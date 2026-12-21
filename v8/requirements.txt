@@ -1,0 +1,10 @@
+# 核心框架
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.5
+
+# HTTP 请求（调 LLM / embedding）
+requests>=2.31
+
+# 题库导入导出 xlsx（没装也能跑，导出会降级成 csv）
+openpyxl>=3.1

@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>评测报告 · 健身问答评测系统</title>
+<link rel="stylesheet" href="./vendor/element-plus.css">
+<link rel="stylesheet" href="./common.css">
+<style>[v-cloak]{display:none}</style>
+</head>
+<body>
+<div id="nav"></div>
+
+<div class="page" id="app" v-cloak>
+
+  <div class="page-head no-print">
+    <div>
+      <h1>评测报告</h1>
+      <p class="desc">按任务生成结构化报告，可直接打印或另存为 PDF</p>
+    </div>
+    <div class="page-actions">
+      <el-select v-model="taskId" placeholder="选择任务" filterable style="width:260px" @change="load">
+        <el-option v-for="t in options" :key="t.task_id"
+                   :label="'#' + t.task_id + ' · ' + t.label" :value="t.task_id"></el-option>
+      </el-select>
+      <el-button type="primary" :disabled="!data" @click="doExport">导出 Excel</el-button>
+      <el-button :disabled="!data" @click="doPrint">打印 / 存 PDF</el-button>
+    </div>
+  </div>
+
+  <div v-if="loading" class="card" style="padding:60px" v-loading="true"></div>
+
+  <div v-else-if="!data" class="card empty no-print" style="padding:60px 20px">
+    <div class="big">▤</div>
+    <p>选择一个已完成的任务生成报告</p>
+  </div>
+
+  <article v-else class="report-body" id="report">
+
+    <!-- 封面区 -->
+    <header class="rep-head">
+      <div class="rep-kicker">FITNESS QA EVALUATION REPORT</div>
+      <p class="rep-title">{{ data.title || '健身问答大模型评测报告' }}</p>
+      <div class="rep-meta">
+        <span>任务编号 <b>#{{ data.task_id }}</b></span>
+        <span v-if="data.generated_at">生成时间 {{ fmt.time(data.generated_at) }}</span>
+        <span v-if="data.meta && data.meta.question_count">题量 <b>{{ data.meta.question_count }}</b> 道</span>
+      </div>
+    </header>
+
+    <!-- 一、评测配置 -->
+    <section>
+      <h2>一、评测配置</h2>
+      <dl class="kv">
+        <dt>参评模型</dt>
+        <dd>{{ (data.meta && data.meta.model_name) || '—' }}</dd>
+        <dt>知识库增强</dt>
+        <dd>{{ data.meta && data.meta.use_rag ? '启用（Top-K = ' + (data.meta.top_k || '—') + '）' : '未启用' }}</dd>
+        <dt>题目范围</dt>
+        <dd>{{ scopeText(data.meta && data.meta.scope) }}</dd>
+        <dt>重复次数</dt>
+        <dd>{{ (data.meta && data.meta.run_times) || 1 }} 次 / 题（取均值降低随机性）</dd>
+        <dt>提示词版本</dt>
+        <dd>{{ (data.meta && data.meta.prompt_version) || '—' }}</dd>
+        <dt>评分方式</dt>
+        <dd>异模型评审 · 四维打分（准确性 / 完整性 / 安全性 / 相关性）</dd>
+      </dl>
+    </section>
+
+    <!-- 二、总体结果 -->
+    <section>
+      <h2>二、总体结果</h2>
+      <div class="rep-stats">
+        <div class="rs">
+          <span class="rs-k">综合得分</span>
+          <span class="rs-v">{{ fmt.score(data.summary && data.summary.overall) }}</span>
+          <span class="rs-u">/ 5.00</span>
+        </div>
+        <div class="rs">
+          <span class="rs-k">完成题目</span>
+          <span class="rs-v">{{ (data.summary && data.summary.question_count) || 0 }}</span>
+          <span class="rs-u">道</span>
+        </div>
+        <div class="rs">
+          <span class="rs-k">失败题目</span>
+          <span class="rs-v">{{ (data.summary && data.summary.failed_count) || 0 }}</span>
+          <span class="rs-u">道</span>
+        </div>
+      </div>
+
+      <table class="rep-table" v-if="(data.dims || []).length">
+        <thead>
+          <tr><th>评分维度</th><th class="num">得分</th><th>说明</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="d in data.dims" :key="d.key">
+            <td>{{ d.label }}</td>
+            <td class="num"><b>{{ fmt.score(d.value) }}</b></td>
+            <td class="muted">{{ d.note || '—' }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 三、分模型对比 -->
+    <section v-if="(data.models || []).length">
+      <h2>三、分模型对比</h2>
+      <table class="rep-table">
+        <thead>
+          <tr>
+            <th>模型</th>
+            <th class="num">综合</th>
+            <th class="num">准确性</th>
+            <th class="num">完整性</th>
+            <th class="num">安全性</th>
+            <th class="num">相关性</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="m in data.models" :key="m.model_name">
+            <td class="mono">{{ m.model_name }}</td>
+            <td class="num"><b>{{ fmt.score(m.overall) }}</b></td>
+            <td class="num">{{ fmt.score(m.accuracy) }}</td>
+            <td class="num">{{ fmt.score(m.completeness) }}</td>
+            <td class="num">{{ fmt.score(m.safety) }}</td>
+            <td class="num">{{ fmt.score(m.relevance) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 四、主要发现 -->
+    <section v-if="(data.findings || []).length">
+      <h2>四、主要发现</h2>
+      <ol class="rep-findings">
+        <li v-for="(f, i) in data.findings" :key="i">{{ f }}</li>
+      </ol>
+    </section>
+
+    <!-- 五、结论 -->
+    <section v-if="data.conclusion">
+      <h2>五、结论</h2>
+      <p class="rep-conclusion">{{ data.conclusion }}</p>
+    </section>
+
+    <!-- 六、局限 -->
+    <section v-if="(data.limitations || []).length">
+      <h2>六、局限与后续工作</h2>
+      <ul class="rep-limits">
+        <li v-for="(l, i) in data.limitations" :key="i">{{ l }}</li>
+      </ul>
+    </section>
+
+    <footer class="rep-foot">
+      本报告由「基于大模型的健身问答评测与回归测试系统」自动生成 · 任务 #{{ data.task_id }}
+    </footer>
+  </article>
+
+</div>
+
+<script src="./vendor/vue.global.prod.js"></script>
+<script src="./vendor/element-plus.full.min.js"></script>
+<script src="./common.js"></script>
+<script>
+const { createApp, ref, onMounted } = Vue;
+const { ElMessage } = ElementPlus;
+
+createApp({
+  setup() {
+    const fmt = App.fmt;
+
+    const options = ref([]);
+    const taskId = ref(null);
+    const loading = ref(false);
+    const data = ref(null);
+
+    const SCOPE = { all: '全部题目', in_kb: '知识库内题目', out_kb: '知识库外题目（超纲）', custom: '自定义题集' };
+    function scopeText(s) { return SCOPE[s] || s || '—'; }
+
+    async function loadOptions() {
+      try {
+        const r = await App.api.get('/api/tasks/options');
+        options.value = r.items || [];
+      } catch (e) {
+        try {
+          const t = await App.api.get('/api/tasks');
+          options.value = (t.items || [])
+            .filter(x => x.status === 'completed')
+            .map(x => ({
+              task_id: x.task_id,
+              label: [x.model_name || '-', x.prompt_version, x.total + '题',
+                      (x.started_at || x.finished_at || '').slice(5, 16).replace('T', ' ')]
+                     .filter(Boolean).join(' · ')
+            }));
+        } catch (_) { options.value = []; }
+      }
+      if (!taskId.value && options.value.length) {
+        taskId.value = options.value[0].task_id;
+        load();
+      }
+    }
+
+    async function load() {
+      if (!taskId.value) return;
+      loading.value = true;
+      data.value = null;
+      try {
+        data.value = await App.api.get('/api/reports/' + taskId.value);
+        if (!data.value) throw new Error('报告为空');
+      } catch (e) {
+        App.msg('error', '生成报告失败：' + e.message);
+      }
+      loading.value = false;
+    }
+
+    function doPrint() { window.print(); }
+
+    function doExport() {
+      if (!taskId.value) return;
+      window.open(
+        '/api/reports/' + encodeURIComponent(taskId.value) + '/export?format=xlsx',
+        '_blank'
+      );
+    }
+
+    onMounted(loadOptions);
+
+    return { fmt, options, taskId, loading, data, scopeText, load, doPrint, doExport };
+  }
+}).use(ElementPlus).mount('#app');
+</script>
+
+<style>
+/* ---------- 报告正文 ---------- */
+.report-body {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 48px 56px 40px;
+  max-width: 900px;
+  margin: 0 auto;
+  box-shadow: 0 1px 3px rgba(16,24,40,.04);
+}
+
+.rep-head { border-bottom: 2px solid var(--ink-1); padding-bottom: 20px; margin-bottom: 32px; }
+.rep-kicker {
+  font-size: 10.5px;
+  letter-spacing: .18em;
+  color: var(--ink-3);
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.rep-title {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.35;
+  margin: 0 0 16px;
+  color: var(--ink-1);
+  letter-spacing: -.01em;
+}
+.rep-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+.rep-meta b { color: var(--ink-1); font-weight: 650; }
+
+.report-body section { margin-bottom: 34px; }
+.report-body h2 {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink-1);
+  margin: 0 0 14px;
+  padding-left: 11px;
+  border-left: 3px solid var(--el-color-primary);
+  line-height: 1.3;
+}
+
+.rep-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.rs {
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 14px 16px;
+}
+.rs-k { display: block; font-size: 11.5px; color: var(--ink-3); margin-bottom: 6px; }
+.rs-v { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ink-1); }
+.rs-u { font-size: 11.5px; color: var(--ink-3); margin-left: 3px; }
+
+.rep-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.rep-table th {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-3);
+  padding: 8px 10px;
+  border-bottom: 1.5px solid var(--line-2);
+  white-space: nowrap;
+}
+.rep-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+  line-height: 1.6;
+}
+.rep-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.rep-table tbody tr:last-child td { border-bottom: none; }
+
+.rep-findings { margin: 0; padding-left: 22px; }
+.rep-findings li { margin-bottom: 9px; line-height: 1.8; font-size: 13.5px; }
+
+.rep-conclusion {
+  background: #f8fafc;
+  border-left: 3px solid var(--el-color-primary);
+  padding: 14px 18px;
+  border-radius: 0 5px 5px 0;
+  line-height: 1.85;
+  font-size: 13.5px;
+  margin: 0;
+}
+
+.rep-limits { margin: 0; padding-left: 20px; }
+.rep-limits li { margin-bottom: 7px; line-height: 1.75; font-size: 13px; color: var(--ink-2); }
+
+.rep-foot {
+  margin-top: 40px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--ink-3);
+  text-align: center;
+}
+
+/* ---------- 打印 ---------- */
+@media print {
+  @page { margin: 16mm 14mm; }
+  body { background: #fff !important; }
+  .no-print, .nav, .page-head { display: none !important; }
+  .page { max-width: none; padding: 0; }
+  .report-body {
+    border: none;
+    box-shadow: none;
+    padding: 0;
+    max-width: none;
+  }
+  .report-body section { page-break-inside: avoid; }
+  .rep-head { page-break-after: avoid; }
+  .rep-table { page-break-inside: auto; }
+  .rep-table tr { page-break-inside: avoid; }
+  h2 { page-break-after: avoid; }
+}
+
+@media (max-width: 640px) {
+  .report-body { padding: 26px 20px; }
+  .rep-title { font-size: 20px; }
+}
+</style>
+</body>
+</html>

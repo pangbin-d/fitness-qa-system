@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>评测任务 · 健身问答评测系统</title>
+<link rel="stylesheet" href="./vendor/element-plus.css">
+<link rel="stylesheet" href="./common.css">
+<style>[v-cloak]{display:none}</style>
+</head>
+<body>
+<div id="nav"></div>
+
+<div class="page" id="app" v-cloak>
+
+  <div class="page-head">
+    <div>
+      <h1>评测任务</h1>
+      <p class="desc">创建、执行、取消与续跑批量评测任务</p>
+    </div>
+    <div class="page-actions">
+      <el-button type="primary" @click="openCreate">发起评测</el-button>
+      <el-button @click="load" :loading="loading">刷新</el-button>
+    </div>
+  </div>
+
+  <!-- 工具栏 -->
+  <div class="toolbar">
+    <el-radio-group v-model="statusFilter" size="default" @change="load">
+      <el-radio-button label="">全部</el-radio-button>
+      <el-radio-button label="running">运行中</el-radio-button>
+      <el-radio-button label="completed">已完成</el-radio-button>
+      <el-radio-button label="failed">失败</el-radio-button>
+      <el-radio-button label="pending">待执行</el-radio-button>
+    </el-radio-group>
+    <div class="spacer"></div>
+    <span class="muted" style="font-size:12.5px" v-if="polling">自动刷新中（3 秒）</span>
+    <el-tag v-if="runningCount > 0" type="warning" effect="plain" size="small">
+      {{ runningCount }} 个任务运行中
+    </el-tag>
+  </div>
+
+  <!-- 任务表 -->
+  <div class="card" style="padding:0;overflow:hidden">
+    <el-table :data="tasks" v-loading="loading" empty-text="暂无任务，点右上角「发起评测」" style="width:100%">
+      <el-table-column prop="task_id" label="任务 ID" width="135">
+        <template #default="s"><span class="mono">{{ s.row.task_id }}</span></template>
+      </el-table-column>
+      <el-table-column label="被测模型" min-width="165" show-overflow-tooltip>
+        <template #default="s">{{ s.row.model_name || '—' }}</template>
+      </el-table-column>
+      <el-table-column label="RAG" width="72" align="center">
+        <template #default="s">
+          <el-tag :type="s.row.use_rag ? 'success' : 'info'" size="small" effect="plain">
+            {{ s.row.use_rag ? '开' : '关' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="状态" width="96">
+        <template #default="s">
+          <span class="tag-dot" :class="fmt.status(s.row.status)[1]">{{ fmt.status(s.row.status)[0] }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="进度" width="160">
+        <template #default="s">
+          <div style="display:flex;align-items:center;gap:8px">
+            <el-progress
+              style="flex:1"
+              :percentage="fmt.pct(s.row.done, s.row.total)"
+              :status="s.row.status === 'failed' ? 'exception' : (s.row.status === 'completed' ? 'success' : undefined)"
+              :stroke-width="6" :show-text="false"></el-progress>
+            <span class="mono muted" style="font-size:12px">{{ s.row.done }}/{{ s.row.total }}</span>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="均分" width="82" align="right">
+        <template #default="s"><b>{{ fmt.score(s.row.avg_overall) }}</b></template>
+      </el-table-column>
+      <el-table-column label="失败" width="70" align="right">
+        <template #default="s">
+          <span :style="{color: s.row.failed > 0 ? 'var(--bad)' : 'var(--ink-3)'}">{{ s.row.failed || 0 }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="耗时" width="92">
+        <template #default="s"><span class="muted">{{ fmt.duration(s.row.started_at, s.row.finished_at) }}</span></template>
+      </el-table-column>
+      <el-table-column label="操作" width="178" align="right" fixed="right">
+        <template #default="s">
+          <el-button link type="primary" @click="openDetail(s.row)">详情</el-button>
+          <el-button v-if="s.row.status === 'running'" link type="warning" @click="cancelTask(s.row)">取消</el-button>
+          <el-button
+            v-if="s.row.status === 'cancelled' || s.row.status === 'failed'"
+            link type="success" @click="resumeTask(s.row)">续跑</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+  </div>
+
+  <!-- ============ 发起评测 ============ -->
+  <el-dialog v-model="createVisible" title="发起评测" width="620px" :close-on-click-modal="false">
+    <el-form :model="form" label-width="104px" label-position="right">
+
+      <el-form-item label="被测模型">
+        <el-select v-model="form.model_keys" multiple filterable allow-create default-first-option
+                   placeholder="选择或输入模型 key" style="width:100%">
+          <el-option v-for="m in modelOptions" :key="m.value" :label="m.label" :value="m.value"></el-option>
+        </el-select>
+        <div class="hint">一个模型创建一个任务，便于单独取消和续跑</div>
+      </el-form-item>
+
+      <el-form-item label="题库范围">
+        <el-select v-model="form.scope" style="width:100%">
+          <el-option label="全部题目" value="all"></el-option>
+          <el-option label="指定批次" value="batch"></el-option>
+          <el-option label="仅知识库内题目" value="in_kb"></el-option>
+          <el-option label="仅超纲题目" value="out_kb"></el-option>
+        </el-select>
+        <div class="hint">
+          超纲题专门验证 RAG 会不会被无关资料带偏
+        </div>
+      </el-form-item>
+
+      <el-form-item label="批次" v-if="form.scope !== 'all'">
+        <el-select v-model="form.batch" style="width:100%"
+                   :placeholder="form.scope === 'batch' ? '必选，如 v3_60' : '不选=全部批次'"
+                   clearable>
+          <el-option v-for="b in batchOptions" :key="b.batch"
+                     :label="b.batch + ' · ' + b.question_count + ' 题'" :value="b.batch"></el-option>
+        </el-select>
+      </el-form-item>
+
+      <el-form-item label="题数上限">
+        <el-input-number v-model="form.limit" :min="1" :max="1000" placeholder="不限"></el-input-number>
+        <span class="hint" style="margin-left:10px">不填=跑全部，填了就只跑前 N 题</span>
+      </el-form-item>
+
+      <el-form-item label="检索增强">
+        <el-switch v-model="form.use_rag" active-text="启用 RAG" inactive-text="纯对话基线"></el-switch>
+      </el-form-item>
+
+      <el-form-item v-if="form.use_rag" label="检索条数">
+        <el-slider v-model="form.top_k" :min="1" :max="10" show-stops style="max-width:280px"></el-slider>
+      </el-form-item>
+
+      <el-form-item label="重复次数">
+        <el-input-number v-model="form.run_times" :min="1" :max="5"></el-input-number>
+        <span class="hint" style="margin-left:10px">多次取平均，降低随机性</span>
+      </el-form-item>
+
+      <el-form-item label="提示词版本">
+        <el-select v-model="form.prompt_version" style="width:100%" placeholder="默认版本">
+          <el-option v-for="p in promptOptions" :key="p.value" :label="p.label" :value="p.value"></el-option>
+        </el-select>
+      </el-form-item>
+
+      <el-form-item label="实验标识">
+        <el-input v-model="form.experiment_id" placeholder="如 exp_rag_v3，用于结果分组对比"></el-input>
+      </el-form-item>
+
+      <el-alert
+        type="info" :closable="false" show-icon
+        title="提交后立即返回任务 ID，评测在后台执行"
+        description="可以在本页看进度，关闭浏览器也不影响；中断后点「续跑」从上次位置继续。"></el-alert>
+    </el-form>
+
+    <template #footer>
+      <el-button @click="createVisible = false">取消</el-button>
+      <el-button type="primary" :loading="submitting" @click="submitCreate">开始评测</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- ============ 任务详情抽屉 ============ -->
+  <el-drawer v-model="drawerVisible" title="任务详情" size="720px">
+    <div v-if="detail" v-loading="detailLoading">
+      <div class="drawer-sec">
+        <h4>基本信息</h4>
+        <dl class="kv">
+          <dt>任务 ID</dt><dd class="mono">{{ detail.task_id }}</dd>
+          <dt>状态</dt>
+          <dd><span class="tag-dot" :class="fmt.status(detail.status)[1]">{{ fmt.status(detail.status)[0] }}</span></dd>
+          <dt>被测模型</dt><dd>{{ detail.model_name || '—' }}</dd>
+          <dt>检索增强</dt><dd>{{ detail.use_rag ? '启用' : '关闭' }}</dd>
+          <dt>进度</dt><dd>{{ detail.done }} / {{ detail.total }}（失败 {{ detail.failed || 0 }}）</dd>
+          <dt>平均分</dt><dd><b>{{ fmt.score(detail.avg_overall) }}</b></dd>
+          <dt>开始时间</dt><dd>{{ fmt.time(detail.started_at) }}</dd>
+          <dt>结束时间</dt><dd>{{ fmt.time(detail.finished_at) }}</dd>
+          <dt>耗时</dt><dd>{{ fmt.duration(detail.started_at, detail.finished_at) }}</dd>
+          <dt v-if="detail.error">错误</dt>
+          <dd v-if="detail.error" style="color:var(--bad)">{{ detail.error }}</dd>
+        </dl>
+      </div>
+
+      <div class="drawer-sec">
+        <h4>逐题结果（前 20 条）</h4>
+        <el-table :data="(detail.results || []).slice(0, 20)" size="small" empty-text="暂无结果">
+          <el-table-column prop="question_id" label="#" width="52"></el-table-column>
+          <el-table-column prop="question" label="题目" min-width="220" show-overflow-tooltip></el-table-column>
+          <el-table-column label="综合" width="72" align="right">
+            <template #default="s"><b>{{ fmt.score(s.row.overall) }}</b></template>
+          </el-table-column>
+        </el-table>
+        <div style="margin-top:12px;text-align:right">
+          <el-button type="primary" link @click="goDetail(detail.task_id)">查看完整逐题详情 →</el-button>
+        </div>
+      </div>
+    </div>
+  </el-drawer>
+
+</div>
+
+<script src="./vendor/vue.global.prod.js"></script>
+<script src="./vendor/element-plus.full.min.js"></script>
+<script src="./common.js"></script>
+<script>
+const { createApp, ref, computed, onMounted, onUnmounted } = Vue;
+const { ElMessage, ElMessageBox } = ElementPlus;
+
+/* 模型接口挂了时的兜底：只列 models 表里真实存在的 4 个候选模型，
+   别再写 qwen3-32b 这种库里根本没有的 key，选了必然 404 */
+const FALLBACK_MODELS = [
+  { label: 'DeepSeek V4.1 Flash', value: 'deepseek-v4.1-flash' },
+  { label: 'GLM-4.5-Air',         value: 'glm-4.5-air' },
+  { label: 'Qwen3.5-9B',          value: 'qwen3.5-9b' },
+  { label: 'Seed OSS 36B',        value: 'seed-oss-36b' }
+];
+
+createApp({
+  setup() {
+    const loading = ref(false);
+    const submitting = ref(false);
+    const polling = ref(false);
+    const tasks = ref([]);
+    const statusFilter = ref('');
+    const fmt = App.fmt;
+
+    /* ---- 发起评测 ---- */
+    const createVisible = ref(false);
+    const modelOptions = ref([]);
+    const promptOptions = ref([]);
+    const batchOptions = ref([]);
+    const form = ref({
+      model_keys: [],
+      scope: 'all',
+      batch: '',
+      limit: null,
+      use_rag: true,
+      top_k: 3,
+      run_times: 1,
+      prompt_version: '',
+      experiment_id: ''
+    });
+
+    /* ---- 详情抽屉 ---- */
+    const drawerVisible = ref(false);
+    const detailLoading = ref(false);
+    const detail = ref(null);
+
+    const runningCount = computed(() =>
+      tasks.value.filter(t => t.status === 'running').length
+    );
+
+    let timer = null;
+
+    async function load() {
+      loading.value = true;
+      try {
+        let url = '/api/tasks?limit=100';
+        if (statusFilter.value) url += '&status=' + encodeURIComponent(statusFilter.value);
+        const r = await App.api.get(url);
+        tasks.value = r.items || [];
+      } catch (e) {
+        tasks.value = [];
+        if (e.status !== 404) App.msg('error', '加载任务失败：' + e.message);
+      }
+      loading.value = false;
+    }
+
+    async function loadOptions() {
+      /* 模型列表，失败时用内置四个兜底 */
+      try {
+        const r = await App.api.get('/api/models');
+        const items = r.items || [];
+        if (items.length) {
+          modelOptions.value = items
+            .filter(m => m.role !== 'reviewer')
+            .map(m => ({ label: m.display_name || m.model_key, value: m.model_key }));
+        }
+      } catch (e) {
+        modelOptions.value = FALLBACK_MODELS.slice();
+      }
+      if (!modelOptions.value.length) {
+        modelOptions.value = FALLBACK_MODELS.slice();
+      }
+
+      /* 提示词版本：只列答题提示词，评审提示词混进来会选错 */
+      try {
+        const p = await App.api.get('/api/prompts');
+        const answers = (p.items || []).filter(x => x.purpose === 'answer');
+        promptOptions.value = answers.map(x => ({
+          label: x.version + ' · ' + (x.name || ''),
+          value: x.version
+        }));
+      } catch (e) {
+        promptOptions.value = [];
+      }
+
+      /* 批次列表 */
+      try {
+        const b = await App.api.get('/api/stats/batches');
+        batchOptions.value = b.items || [];
+      } catch (e) {
+        batchOptions.value = [];
+      }
+    }
+
+    function openCreate() {
+      if (!modelOptions.value.length) loadOptions();
+      createVisible.value = true;
+    }
+
+    async function submitCreate() {
+      if (!form.value.model_keys.length) {
+        App.msg('warning', '至少选择一个被测模型');
+        return;
+      }
+      if (form.value.scope === 'batch' && !form.value.batch) {
+        App.msg('warning', '题库范围选了「指定批次」，请先选择批次');
+        return;
+      }
+      submitting.value = true;
+      try {
+        const payload = {
+          model_keys: form.value.model_keys,
+          use_rag: form.value.use_rag,
+          top_k: form.value.top_k,
+          run_times: form.value.run_times,
+          prompt_version: form.value.prompt_version || null,
+          experiment_id: form.value.experiment_id || null,
+          limit: form.value.limit || null,
+          scope: form.value.scope,
+          batch: form.value.scope === 'all' ? null : (form.value.batch || null)
+        };
+        const r = await App.api.post('/api/tasks', payload);
+        App.msg('success', r.message || '任务已创建');
+        createVisible.value = false;
+        await load();
+        startPolling();
+      } catch (e) {
+        App.msg('error', '创建失败：' + e.message);
+      }
+      submitting.value = false;
+    }
+
+    async function openDetail(row) {
+      drawerVisible.value = true;
+      detailLoading.value = true;
+      detail.value = null;
+      try {
+        detail.value = await App.api.get('/api/tasks/' + row.task_id + '/results');
+      } catch (e) {
+        try {
+          detail.value = await App.api.get('/api/tasks/' + row.task_id);
+        } catch (e2) {
+          App.msg('error', '加载详情失败：' + e2.message);
+          drawerVisible.value = false;
+        }
+      }
+      detailLoading.value = false;
+    }
+
+    function goDetail(taskId) {
+      location.href = 'detail.html?task_id=' + taskId;
+    }
+
+    async function cancelTask(row) {
+      try {
+        await ElMessageBox.confirm(
+          '取消后已完成的题目会保留，可以稍后续跑。确定取消任务 ' + row.task_id + '？',
+          '取消任务', { type: 'warning', confirmButtonText: '确定取消', cancelButtonText: '再想想' }
+        );
+      } catch (_) { return; }
+      try {
+        await App.api.post('/api/tasks/' + row.task_id + '/cancel');
+        App.msg('success', '已请求取消');
+        load();
+      } catch (e) {
+        App.msg('error', '取消失败：' + e.message);
+      }
+    }
+
+    async function resumeTask(row) {
+      try {
+        const r = await App.api.post('/api/tasks/' + row.task_id + '/resume');
+        App.msg('success', r.message || '已开始续跑');
+        await load();
+        startPolling();
+      } catch (e) {
+        App.msg('error', '续跑失败：' + e.message);
+      }
+    }
+
+    /* ---- 轮询 ---- */
+    function startPolling() {
+      if (timer) return;
+      polling.value = true;
+      timer = setInterval(async () => {
+        if (runningCount.value === 0) { stopPolling(); return; }
+        await load();
+      }, 3000);
+    }
+
+    function stopPolling() {
+      if (timer) { clearInterval(timer); timer = null; }
+      polling.value = false;
+    }
+
+    onMounted(async () => {
+      await load();
+      loadOptions();
+      if (runningCount.value > 0) startPolling();
+    });
+
+    onUnmounted(stopPolling);
+
+    return {
+      loading, submitting, polling, tasks, statusFilter, runningCount, fmt,
+      createVisible, form, modelOptions, promptOptions, batchOptions,
+      drawerVisible, detail, detailLoading,
+      load, openCreate, submitCreate, openDetail, goDetail, cancelTask, resumeTask
+    };
+  }
+}).use(ElementPlus).mount('#app');
+</script>
+
+<style>
+.hint { font-size: 12px; color: var(--ink-3); line-height: 1.6; margin-top: 4px; }
+</style>
+</body>
+</html>

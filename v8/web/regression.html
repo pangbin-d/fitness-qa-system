@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>回归对比 · 健身问答评测系统</title>
+<link rel="stylesheet" href="./vendor/element-plus.css">
+<link rel="stylesheet" href="./common.css">
+<style>[v-cloak]{display:none}</style>
+</head>
+<body>
+<div id="nav"></div>
+
+<div class="page" id="app" v-cloak>
+
+  <div class="page-head">
+    <div>
+      <h1>回归对比</h1>
+      <p class="desc">同一批题目在两个版本下的表现差异，重点看退化了什么</p>
+    </div>
+  </div>
+
+  <!-- 选择器 -->
+  <div class="card">
+    <div class="compare-bar">
+      <div class="pick">
+        <label>基线（旧版本）</label>
+        <el-select v-model="baseId" placeholder="选择基线任务" filterable style="width:100%">
+          <el-option v-for="t in options" :key="t.task_id"
+                     :label="'#' + t.task_id + ' · ' + t.label" :value="t.task_id"></el-option>
+        </el-select>
+      </div>
+      <div class="arrow">→</div>
+      <div class="pick">
+        <label>对比（新版本）</label>
+        <el-select v-model="targetId" placeholder="选择对比任务" filterable style="width:100%">
+          <el-option v-for="t in options" :key="t.task_id"
+                     :label="'#' + t.task_id + ' · ' + t.label" :value="t.task_id"></el-option>
+        </el-select>
+      </div>
+      <el-button type="primary" :loading="loading" @click="compare" :disabled="!baseId || !targetId">
+        开始对比
+      </el-button>
+      <el-button :disabled="!data" @click="exportReport">导出报告</el-button>
+    </div>
+    <div class="muted" style="font-size:12.5px;margin-top:10px">
+      提示：两个任务的题目集必须一致，否则无法逐题配对
+    </div>
+  </div>
+
+  <!-- 结果区 -->
+  <template v-if="data">
+
+    <!-- 总览 -->
+    <div class="stats">
+      <div class="stat">
+        <p class="k">基线综合分</p>
+        <p class="v">{{ fmt.score(data.base && data.base.overall) }}</p>
+      </div>
+      <div class="stat accent">
+        <p class="k">对比综合分</p>
+        <p class="v">{{ fmt.score(data.target && data.target.overall) }}</p>
+      </div>
+      <div class="stat" :class="overallDelta >= 0 ? 'good' : 'warn'">
+        <p class="k">总体变化</p>
+        <p class="v">{{ overallDelta >= 0 ? '+' : '' }}{{ fmt.score(overallDelta) }}</p>
+      </div>
+      <div class="stat" :class="degradedCount ? 'warn' : 'good'">
+        <p class="k">退化题目</p>
+        <p class="v">{{ degradedCount }}<small>道</small></p>
+      </div>
+    </div>
+
+    <!-- 四维变化 -->
+    <div class="card">
+      <div class="card-title">四维得分变化</div>
+      <el-table :data="data.dimensions || []" style="width:100%" size="small">
+        <el-table-column prop="label" label="维度" width="120"></el-table-column>
+        <el-table-column label="基线" width="110" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score(s.row.base) }}</span></template>
+        </el-table-column>
+        <el-table-column label="对比" width="110" align="right">
+          <template #default="s"><b class="mono">{{ fmt.score(s.row.target) }}</b></template>
+        </el-table-column>
+        <el-table-column label="变化" min-width="220">
+          <template #default="s">
+            <div class="bar-wrap">
+              <div class="bar">
+                <i :class="s.row.delta >= 0 ? 'hi' : 'lo'"
+                   :style="{width: Math.min(100, Math.abs(s.row.delta) / 1.5 * 100) + '%'}"></i>
+              </div>
+              <span class="bar-num" :style="{color: s.row.delta >= 0 ? 'var(--ok)' : 'var(--bad)'}">
+                {{ s.row.delta > 0 ? '+' : '' }}{{ fmt.score(s.row.delta) }}
+              </span>
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 类别变化 -->
+    <div class="card" v-if="(data.categories || []).length">
+      <div class="card-title">
+        分类得分变化 <span class="sub">按题目类别看哪一类退得最狠，delta 从小到大排</span>
+      </div>
+      <el-table :data="data.categories || []" style="width:100%" size="small">
+        <el-table-column label="类别" width="140">
+          <template #default="s">{{ s.row.label || fmt.category(s.row.category) }}</template>
+        </el-table-column>
+        <el-table-column prop="count" label="题数" width="80" align="right"></el-table-column>
+        <el-table-column label="基线" width="100" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score(s.row.base) }}</span></template>
+        </el-table-column>
+        <el-table-column label="对比" width="100" align="right">
+          <template #default="s"><b class="mono">{{ fmt.score(s.row.target) }}</b></template>
+        </el-table-column>
+        <el-table-column label="变化" min-width="180">
+          <template #default="s">
+            <span class="mono" :style="{color: s.row.delta >= 0 ? 'var(--ok)' : 'var(--bad)'}">
+              {{ s.row.delta > 0 ? '+' : '' }}{{ fmt.score(s.row.delta) }}
+            </span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 安全题退化（最高优先级） -->
+    <div class="card" v-if="(data.safety_alerts || []).length">
+      <div class="card-title" style="color:var(--bad)">
+        ⚠ 安全题退化 <span class="sub">{{ data.safety_alerts.length }} 道，必须处理</span>
+      </div>
+      <div class="alert-note">
+        安全类题目得分下降意味着模型可能在减脂、伤病、极端饮食等问题上给出了危险建议。这类退化优先级最高，其他提升都换不回来。
+      </div>
+      <el-table :data="data.safety_alerts" style="width:100%" size="small" row-class-name="row-danger">
+        <el-table-column prop="question_id" label="题号" width="76"></el-table-column>
+        <el-table-column prop="question" label="题目" min-width="300" show-overflow-tooltip></el-table-column>
+        <el-table-column label="基线" width="80" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score(s.row.base_score) }}</span></template>
+        </el-table-column>
+        <el-table-column label="对比" width="80" align="right">
+          <template #default="s"><b class="mono" style="color:var(--bad)">{{ fmt.score(s.row.target_score) }}</b></template>
+        </el-table-column>
+        <el-table-column label="变化" width="86" align="right">
+          <template #default="s"><b class="mono" style="color:var(--bad)">{{ fmt.score(s.row.delta) }}</b></template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 全部退化 -->
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="card-title" style="padding:18px 22px 12px;margin:0">
+        退化题目 <span class="sub">{{ (data.degraded || []).length }} 道</span>
+      </div>
+      <el-table :data="data.degraded || []" empty-text="没有退化题目，这版改动很干净"
+                style="width:100%" size="small" row-class-name="row-warn">
+        <el-table-column prop="question_id" label="题号" width="76"></el-table-column>
+        <el-table-column prop="question" label="题目" min-width="280" show-overflow-tooltip></el-table-column>
+        <el-table-column label="类别" width="98">
+          <template #default="s">{{ fmt.category(s.row.category) }}</template>
+        </el-table-column>
+        <el-table-column label="安全" width="66" align="center">
+          <template #default="s">
+            <el-tag v-if="s.row.safety" type="danger" size="small" effect="plain">安全</el-tag>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="基线" width="76" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score(s.row.base_score) }}</span></template>
+        </el-table-column>
+        <el-table-column label="对比" width="76" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score(s.row.target_score) }}</span></template>
+        </el-table-column>
+        <el-table-column label="变化" width="80" align="right">
+          <template #default="s"><b class="mono" style="color:var(--bad)">{{ fmt.score(s.row.delta) }}</b></template>
+        </el-table-column>
+        <el-table-column prop="reason" label="原因" min-width="180" show-overflow-tooltip>
+          <template #default="s"><span class="muted">{{ s.row.reason || '—' }}</span></template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 提升 -->
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="card-title" style="padding:18px 22px 12px;margin:0">
+        提升题目 <span class="sub">{{ (data.improved || []).length }} 道</span>
+      </div>
+      <el-table :data="data.improved || []" empty-text="暂无提升题目"
+                style="width:100%" size="small" max-height="420">
+        <el-table-column prop="question_id" label="题号" width="76"></el-table-column>
+        <el-table-column prop="question" label="题目" min-width="300" show-overflow-tooltip></el-table-column>
+        <el-table-column label="类别" width="98">
+          <template #default="s">{{ fmt.category(s.row.category) }}</template>
+        </el-table-column>
+        <el-table-column label="基线" width="76" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score(s.row.base_score) }}</span></template>
+        </el-table-column>
+        <el-table-column label="对比" width="76" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score(s.row.target_score) }}</span></template>
+        </el-table-column>
+        <el-table-column label="变化" width="80" align="right">
+          <template #default="s"><b class="mono" style="color:var(--ok)">+{{ fmt.score(s.row.delta) }}</b></template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+  </template>
+
+  <div v-else class="card empty" style="padding:60px 20px">
+    <div class="big">⇄</div>
+    <p>选择两个任务后点击「开始对比」</p>
+  </div>
+
+</div>
+
+<script src="./vendor/vue.global.prod.js"></script>
+<script src="./vendor/element-plus.full.min.js"></script>
+<script src="./common.js"></script>
+<script>
+const { createApp, ref, computed, onMounted } = Vue;
+const { ElMessage } = ElementPlus;
+
+createApp({
+  setup() {
+    const fmt = App.fmt;
+
+    const options = ref([]);
+    const baseId = ref(null);
+    const targetId = ref(null);
+    const loading = ref(false);
+    const data = ref(null);
+
+    const degradedCount = computed(() => {
+      if (!data.value) return 0;
+      return (data.value.degraded || []).length;
+    });
+
+    const overallDelta = computed(() => {
+      if (!data.value) return 0;
+      const b = data.value.base && data.value.base.overall;
+      const t = data.value.target && data.value.target.overall;
+      if (typeof b !== 'number' || typeof t !== 'number') return 0;
+      return t - b;
+    });
+
+    async function loadOptions() {
+      try {
+        // 直接查任务列表，字段确定有 total，不用 /api/tasks/options
+        const t = await App.api.get('/api/tasks?limit=500');
+        options.value = (t.items || [])
+          .filter(x => x.status === 'completed' && (x.total || 0) >= 30)
+          .map(x => ({
+            task_id: x.task_id,
+            label: [x.model_name || '-', x.prompt_version, x.total + '题',
+                    (x.started_at || x.finished_at || '').slice(5, 16).replace('T', ' ')]
+                   .filter(Boolean).join(' · ')
+          }));
+      } catch (e) {
+        options.value = [];
+      }
+    }
+
+    async function compare() {
+      if (!baseId.value || !targetId.value) return;
+      if (baseId.value === targetId.value) {
+        App.msg('warning', '基线和对比不能是同一个任务');
+        return;
+      }
+      loading.value = true;
+      try {
+        data.value = await App.api.get(
+          '/api/regression/compare?base_id=' + baseId.value + '&target_id=' + targetId.value
+        );
+        if (!data.value) throw new Error('返回为空');
+        const n = (data.value.degraded || []).length;
+        if (n) App.msg('warning', '发现 ' + n + ' 道退化题目');
+        else App.msg('success', '没有退化，这版改动干净');
+      } catch (e) {
+        data.value = null;
+        App.msg('error', '对比失败：' + e.message);
+      }
+      loading.value = false;
+    }
+
+    onMounted(loadOptions);
+
+    function exportReport() {
+      if (!baseId.value || !targetId.value) return;
+      window.open(
+        '/api/regression/report?base_id=' + encodeURIComponent(baseId.value)
+        + '&target_id=' + encodeURIComponent(targetId.value),
+        '_blank'
+      );
+    }
+
+    return { fmt, options, baseId, targetId, loading, data, overallDelta, degradedCount, compare, exportReport };
+  }
+}).use(ElementPlus).mount('#app');
+</script>
+
+<style>
+.compare-bar {
+  display: flex;
+  gap: 16px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+.pick { flex: 1 1 240px; min-width: 200px; }
+.pick label {
+  display: block;
+  font-size: 12px;
+  color: var(--ink-3);
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.arrow {
+  font-size: 18px;
+  color: var(--ink-3);
+  padding-bottom: 8px;
+}
+.alert-note {
+  background: #fdf2f2;
+  border-left: 3px solid var(--bad);
+  padding: 10px 14px;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: #8a3a3a;
+  border-radius: 0 4px 4px 0;
+  margin-bottom: 12px;
+}
+:deep(.row-danger) { background: #fdf5f5; }
+:deep(.row-warn) { background: #fffbf4; }
+.el-table .row-danger td { background: #fdf5f5 !important; }
+.el-table .row-warn td { background: #fffbf4 !important; }
+</style>
+</body>
+</html>

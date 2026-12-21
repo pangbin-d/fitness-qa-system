@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>单题对比 · 健身问答评测系统</title>
+<link rel="stylesheet" href="./vendor/element-plus.css">
+<link rel="stylesheet" href="./common.css">
+<style>[v-cloak]{display:none}</style>
+</head>
+<body>
+<div id="nav"></div>
+
+<div class="page" id="app" v-cloak>
+
+  <div class="page-head">
+    <div>
+      <h1>单题对比</h1>
+      <p class="desc">
+        <span v-if="qid">题目 <b class="mono">{{ qid }}</b></span>
+        <span v-if="batch"> · {{ batch === 'all' ? '全部批次' : ('批次 ' + batch) }}</span>
+        <span v-if="items.length"> · {{ items.length }} 个模型作答</span>
+        <span v-if="rag === 1"> · 启用 RAG</span>
+        <span v-else> · 关闭 RAG</span>
+      </p>
+    </div>
+    <div class="page-actions">
+      <el-button size="small" :type="rag === 1 ? 'primary' : ''" @click="setRag(1)">启用 RAG</el-button>
+      <el-button size="small" :type="rag === 0 ? 'primary' : ''" @click="setRag(0)">关闭 RAG</el-button>
+      <el-button size="small" :disabled="!prevId" @click="goPrev">上一题</el-button>
+      <el-button size="small" :disabled="!nextId" @click="goNext">下一题</el-button>
+      <el-button size="small" @click="load" :loading="loading">刷新</el-button>
+      <el-button size="small" @click="goBack">返回结果分析</el-button>
+    </div>
+  </div>
+
+  <div v-if="loading" class="card" style="padding:60px" v-loading="true"></div>
+
+  <div v-else-if="!items.length" class="card empty" style="padding:60px 20px">
+    <div class="big">◌</div>
+    <p>{{ errorMsg || '没有找到这道题的结果数据' }}</p>
+    <p class="muted" style="font-size:12.5px;margin-top:8px">
+      URL 需要带上 question_id，例如 detail.html?question_id=q001&amp;batch=v3_60&amp;rag=1
+    </p>
+  </div>
+
+  <template v-else>
+
+    <!-- 题目卡 -->
+    <div class="card question-card">
+      <div class="q-head">
+        <span class="q-id">{{ qid }}</span>
+        <el-tag size="small" effect="plain">{{ fmt.category(head.category) }}</el-tag>
+        <el-tag v-if="head.safety" type="danger" size="small" effect="plain">安全类</el-tag>
+        <el-tag v-if="head.is_in_kb === 0 || head.is_in_kb === false" type="warning" size="small" effect="plain">超纲题</el-tag>
+        <el-tag :type="rag === 1 ? 'primary' : 'info'" size="small" effect="plain">
+          {{ rag === 1 ? 'RAG 开' : 'RAG 关' }}
+        </el-tag>
+        <span class="muted" style="margin-left:auto;font-size:12px">
+          {{ items.length }} 个模型 · {{ citedCount }} 个标注了引用序号
+        </span>
+      </div>
+      <p class="q-text">{{ head.question }}</p>
+      <div v-if="head.ref_points" class="q-ref">
+        <b>参考要点</b>{{ head.ref_points }}
+      </div>
+    </div>
+
+    <!-- 得分一览 -->
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="card-title" style="padding:18px 22px 0;margin-bottom:12px">
+        得分对比 <span class="sub">按综合分降序 · 稳定性看同题重复运行</span>
+      </div>
+      <el-table :data="sorted" style="width:100%" size="small">
+        <el-table-column label="#" width="52" align="center">
+          <template #default="s">
+            <span class="a-rank" :class="'r' + (s.$index + 1)">{{ s.$index + 1 }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="model_name" label="模型" min-width="170" show-overflow-tooltip></el-table-column>
+        <el-table-column label="综合" width="88" align="right">
+          <template #default="s"><b class="mono">{{ fmt.score(s.row.overall) }}</b></template>
+        </el-table-column>
+        <el-table-column label="准确性" width="80" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score((s.row.review || {}).accuracy) }}</span></template>
+        </el-table-column>
+        <el-table-column label="完整性" width="80" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score((s.row.review || {}).completeness) }}</span></template>
+        </el-table-column>
+        <el-table-column label="安全性" width="80" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score((s.row.review || {}).safety) }}</span></template>
+        </el-table-column>
+        <el-table-column label="相关性" width="80" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score((s.row.review || {}).relevance) }}</span></template>
+        </el-table-column>
+        <el-table-column label="稳定性" width="150">
+          <template #default="s">
+            <span v-if="(s.row.run_count || 1) > 1" class="stability">
+              {{ s.row.run_count }} 次 · 均 {{ fmt.score(s.row.run_avg) }}
+              <i :class="rangeClass(s.row.run_range)">极差 {{ fmt.score(s.row.run_range) }}</i>
+            </span>
+            <span v-else class="muted">单次</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="召回" width="70" align="right">
+          <template #default="s">
+            <span class="mono" :class="{ 'cite-warn': notCited(s.row) }">
+              {{ (s.row.sources || []).length }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="耗时" width="88" align="right">
+          <template #default="s">
+            <span class="muted">{{ s.row.latency_ms ? Math.round(s.row.latency_ms) + ' ms' : '—' }}</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 回答对比 -->
+    <div class="card-title" style="margin:26px 0 12px;padding:0 2px">
+      回答对比 <span class="sub">按综合得分排序 · 横向对比同题不同模型的回答质量</span>
+    </div>
+
+    <div class="answers">
+      <div v-for="(a, i) in sorted" :key="a.model_name" class="answer-card">
+        <div class="a-head">
+          <span class="a-rank" :class="'r' + (i + 1)">{{ i + 1 }}</span>
+          <span class="a-model mono">{{ a.model_name }}</span>
+          <span v-if="(a.run_count || 1) > 1" class="a-run" :title="runTitle(a)">
+            {{ a.run_count }}次 均{{ fmt.score(a.run_avg) }}
+          </span>
+          <span class="a-score">{{ fmt.score(a.overall) }}</span>
+        </div>
+
+        <!-- 未引用检索结果提示 -->
+                <!-- RAG 归因说明：只陈述整合方式，不作「未使用」判定 -->
+        <div v-if="notCited(a)" class="a-alert">
+          <b>RAG 召回内容以转述方式整合</b>
+          已召回 {{ (a.sources || []).length }} 条片段，回答未标注 [n] 引用序号，内容以改写方式融入正文。
+        </div>
+
+        <!-- 生成失败 -->
+        <div v-if="a.error" class="a-error">
+          <b>生成失败</b>{{ a.error }}
+        </div>
+
+        <div class="answer-box">{{ a.answer || '（无回答内容）' }}</div>
+
+        <!-- 引用来源 -->
+        <div v-if="(a.sources || []).length" class="a-sources">
+          <div class="a-src-title">引用来源（{{ a.sources.length }} 条）</div>
+          <div v-for="(s, si) in a.sources" :key="si" class="a-src">
+            <span class="a-src-n">{{ si + 1 }}</span>
+            <div class="a-src-body">
+              <div class="a-src-t">{{ s.text || s.content || s }}</div>
+              <div class="a-src-meta">
+                <span v-if="s.aspect">{{ s.aspect }}</span>
+                <span v-if="s.source" class="a-src-from">{{ s.source }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 评审意见 -->
+        <div v-if="(a.review && a.review.reason)" class="a-review">
+          <b>评审意见</b>{{ a.review.reason }}
+        </div>
+      </div>
+    </div>
+
+  </template>
+
+</div>
+
+<script src="./vendor/vue.global.prod.js"></script>
+<script src="./vendor/element-plus.full.min.js"></script>
+<script src="./common.js"></script>
+<script>
+const { createApp, ref, computed, onMounted } = Vue;
+
+createApp({
+  setup() {
+    const fmt = App.fmt;
+
+    const params = new URLSearchParams(location.search);
+    const qid = params.get('question_id') || '';
+    const taskId = params.get('task_id') || '';      // 兼容旧入口（任务列表「详情」）
+    const batch = params.get('batch') || '';
+    const rag = ref(params.get('rag') === '0' ? 0 : 1);
+
+    const loading = ref(false);
+    const items = ref([]);
+    const head = ref({});
+    const errorMsg = ref('');
+    const qOrder = ref([]);          // 题目顺序，来自题目矩阵，用于上一题/下一题
+
+    const sorted = computed(() =>
+      items.value.slice().sort((a, b) => (b.overall || 0) - (a.overall || 0))
+    );
+
+    const citedCount = computed(() =>
+      items.value.filter(a => (a.sources || []).length && !notCited(a)).length
+    );
+
+    const curIdx = computed(() => qOrder.value.indexOf(qid));
+    const prevId = computed(() => curIdx.value > 0 ? qOrder.value[curIdx.value - 1] : '');
+    const nextId = computed(() =>
+      curIdx.value >= 0 && curIdx.value < qOrder.value.length - 1
+        ? qOrder.value[curIdx.value + 1] : ''
+    );
+
+    /* 召回了片段但回答未标注引用序号 → 仅用于提示整合方式，不代表未使用 */
+    function notCited(a) {
+      const src = a.sources || [];
+      const ans = a.answer || '';
+      if (!src.length || !ans) return false;
+      for (let i = 0; i < src.length; i++) {
+        if (ans.indexOf('[' + (i + 1) + ']') !== -1) return false;
+        const t = String(src[i].text || '').slice(0, 20);
+        if (t && ans.indexOf(t) !== -1) return false;
+      }
+      return true;
+    }
+
+    function rangeClass(r) {
+      if (typeof r !== 'number') return '';
+      if (r >= 0.5) return 'rng-hi';
+      if (r >= 0.2) return 'rng-mid';
+      return 'rng-lo';
+    }
+
+    function runTitle(a) {
+      const s = (a.run_scores || []).map(x => fmt.score(x)).join(' / ');
+      return a.run_count + ' 次运行得分：' + s;
+    }
+
+    /* 只为了拿题目顺序，失败不影响主流程 */
+    async function loadOrder() {
+      try {
+        let url = '/api/stats/question-matrix?rag=' + rag.value;
+        if (batch) url += '&batch=' + encodeURIComponent(batch);
+        const r = await App.api.get(url);
+        qOrder.value = (r.questions || []).map(x => x.id);
+      } catch (e) {
+        qOrder.value = [];
+      }
+    }
+
+    async function load() {
+      if (!qid) {
+        errorMsg.value = 'URL 缺少 question_id 参数';
+        return;
+      }
+      loading.value = true;
+      errorMsg.value = '';
+      try {
+        let url = '/api/results/by-question?question_id=' + encodeURIComponent(qid)
+                + '&rag=' + rag.value;
+        if (batch) url += '&batch=' + encodeURIComponent(batch);
+        const r = await App.api.get(url);
+        head.value = r || {};
+        items.value = (r && r.items) || [];
+        if (!items.value.length) {
+          errorMsg.value = '该题在「' + (rag.value === 1 ? '启用' : '关闭') + ' RAG」下没有结果';
+        }
+      } catch (e) {
+        items.value = [];
+        head.value = {};
+        errorMsg.value = '加载失败：' + e.message;
+        if (e.status !== 404) App.msg('error', errorMsg.value);
+      }
+      loading.value = false;
+    }
+
+    function setRag(v) {
+      if (rag.value === v) return;
+      rag.value = v;
+      load();
+    }
+
+    function goto(id) {
+      if (!id) return;
+      const p = new URLSearchParams();
+      p.set('question_id', id);
+      if (batch) p.set('batch', batch);
+      p.set('rag', String(rag.value));
+      location.href = 'detail.html?' + p.toString();
+    }
+    function goPrev() { goto(prevId.value); }
+    function goNext() { goto(nextId.value); }
+
+    function goBack() {
+      location.href = 'results.html' + (batch ? '?batch=' + encodeURIComponent(batch) : '');
+    }
+
+    onMounted(async () => {
+      // 兼容旧入口：从任务列表点进来只带 task_id，自动落到该任务的第一道题
+      if (!qid && taskId) {
+        try {
+          const r = await App.api.get('/api/tasks/' + taskId + '/results');
+          const list = r.items || [];
+          if (list.length) {
+            const sp = new URLSearchParams();
+            sp.set('question_id', String(list[0].question_id));
+            sp.set('rag', String(rag.value));
+            location.replace('detail.html?' + sp.toString());
+            return;
+          }
+        } catch (e) { /* 落到下面的报错分支 */ }
+      }
+      await loadOrder();
+      await load();
+    });
+
+    return {
+      fmt, qid, taskId, batch, rag, loading, items, head, errorMsg, qOrder,
+      sorted, citedCount, prevId, nextId,
+      notCited, rangeClass, runTitle,
+      setRag, goPrev, goNext, goBack, load
+    };
+  }
+}).use(ElementPlus).mount('#app');
+</script>
+
+<style>
+.question-card { border-left: 3px solid var(--el-color-primary); }
+.q-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.q-id {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+.q-text {
+  font-size: 15.5px;
+  line-height: 1.75;
+  font-weight: 500;
+  color: var(--ink);
+  margin: 0 0 12px;
+}
+.q-ref {
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--ink-2);
+  background: #f8fafc;
+  border-radius: 5px;
+  padding: 10px 14px;
+}
+.q-ref b {
+  display: inline-block;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-weight: 600;
+  margin-right: 8px;
+  letter-spacing: .03em;
+}
+
+/* 排名圆点：表格和卡片共用 */
+.a-rank {
+  width: 20px; height: 20px;
+  border-radius: 50%;
+  background: #e8ecf1;
+  color: var(--ink-3);
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+}
+.a-rank.r1 { background: #2b6cb0; color: #fff; }
+.a-rank.r2 { background: #7a9cc0; color: #fff; }
+.a-rank.r3 { background: #b3c4d6; color: #fff; }
+
+/* 稳定性：极差越小越稳 */
+.stability { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; }
+.stability i { font-style: normal; margin-left: 4px; font-weight: 600; }
+.stability i.rng-lo { color: #3f7d4e; }
+.stability i.rng-mid { color: #b07a1e; }
+.stability i.rng-hi { color: #b0413e; }
+
+.cite-warn { color: var(--ink-2); }
+
+.answers {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: 1fr;
+}
+@media (min-width: 1100px) {
+  .answers { grid-template-columns: 1fr 1fr; }
+}
+
+.answer-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+}
+.a-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.a-model { font-size: 13px; font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.a-run {
+  font-size: 11px;
+  color: var(--ink-3);
+  background: #f0f3f7;
+  padding: 1px 7px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+.a-score {
+  font-size: 17px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--el-color-primary);
+}
+
+.a-alert {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-2);
+  background: #f4f6f8;
+  border-left: 3px solid #c9d2dc;
+  border-radius: 4px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+}
+.a-alert b { display: block; font-size: 11.5px; color: var(--ink-2); margin-bottom: 2px; }
+.a-alert b { display: block; font-size: 11.5px; color: #b0413e; margin-bottom: 2px; }
+
+.a-error {
+  font-size: 12px;
+  line-height: 1.7;
+  color: #8a3b38;
+  background: #fdf3f2;
+  border-radius: 4px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+}
+.a-error b { display: block; font-size: 11.5px; color: #b0413e; margin-bottom: 2px; }
+
+.answer-box {
+  font-size: 13.5px;
+  line-height: 1.85;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink);
+  max-height: 380px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.a-sources { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+.a-src-title { font-size: 11.5px; color: var(--ink-3); font-weight: 600; margin-bottom: 8px; }
+.a-src {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-2);
+  margin-bottom: 8px;
+}
+.a-src-n {
+  flex-shrink: 0;
+  width: 16px; height: 16px;
+  border-radius: 3px;
+  background: #eef1f5;
+  color: var(--ink-3);
+  font-size: 10px;
+  display: flex; align-items: center; justify-content: center;
+  margin-top: 2px;
+}
+.a-src-body { flex: 1; }
+.a-src-t { color: var(--ink-2); }
+.a-src-meta { font-size: 11px; color: var(--ink-3); margin-top: 2px; display: flex; gap: 10px; }
+.a-src-from { font-style: italic; }
+
+.a-review {
+  margin-top: 12px;
+  padding: 10px 13px;
+  background: #f8fafc;
+  border-radius: 5px;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--ink-2);
+}
+.a-review b {
+  display: inline-block;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-weight: 600;
+  margin-right: 8px;
+}
+</style>
+</body>
+</html>

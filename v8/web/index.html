@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>概览 · 健身问答评测系统</title>
+<link rel="stylesheet" href="./vendor/element-plus.css">
+<link rel="stylesheet" href="./common.css">
+<style>[v-cloak]{display:none}</style>
+</head>
+<body>
+<div id="nav"></div>
+
+<div class="page" id="app" v-cloak>
+
+  <div class="page-head">
+    <div>
+      <h1>系统概览</h1>
+      <p class="desc">多模型健身问答评测与回归测试 · 四维评分</p>
+    </div>
+    <div class="page-actions">
+      <el-button type="primary" @click="go('tasks.html')">发起评测</el-button>
+      <el-button @click="load" :loading="loading">刷新</el-button>
+    </div>
+  </div>
+
+  <!-- 统计卡 -->
+  <div class="stats">
+    <div class="stat accent">
+      <p class="k">评测任务</p>
+      <p class="v">{{ ov.task_count }}<small>个</small></p>
+    </div>
+    <div class="stat">
+      <p class="k">题库总量</p>
+      <p class="v">{{ ov.question_count }}<small>题</small></p>
+    </div>
+    <div class="stat good">
+      <p class="k">知识库条目</p>
+      <p class="v">{{ ov.knowledge_count }}<small>条</small></p>
+    </div>
+    <div class="stat">
+      <p class="k">已接入模型</p>
+      <p class="v">{{ ov.model_count }}<small>个</small></p>
+    </div>
+  </div>
+
+  <!-- 快捷入口 -->
+  <div class="card">
+    <div class="card-title">快捷入口</div>
+    <div class="quick">
+      <a class="quick-item" href="tasks.html">
+        <b>发起评测</b>
+        <span>选择题库、模型与检索条件，批量跑分</span>
+      </a>
+      <a class="quick-item" href="results.html">
+        <b>结果分析</b>
+        <span>四维得分对比、分类统计、耗时</span>
+      </a>
+      <a class="quick-item" href="regression.html">
+        <b>回归对比</b>
+        <span>新旧版本差异、退化题目定位</span>
+      </a>
+      <a class="quick-item" href="quality.html">
+        <b>数据质量</b>
+        <span>评分异常、采样不足、失败率校验</span>
+      </a>
+    </div>
+  </div>
+
+  <!-- 最近任务 -->
+  <div class="card">
+    <div class="card-title">最近任务 <span class="sub">最多显示 8 条</span></div>
+    <el-table :data="tasks" v-loading="loading" empty-text="暂无评测任务，去「评测任务」页发起一个">
+      <el-table-column prop="task_id" label="任务 ID" width="140">
+        <template #default="s">
+          <span class="mono">{{ s.row.task_id }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column prop="model_name" label="被测模型" min-width="170" show-overflow-tooltip>
+        <template #default="s">{{ s.row.model_name || '—' }}</template>
+      </el-table-column>
+      <el-table-column label="RAG" width="80" align="center">
+        <template #default="s">
+          <el-tag :type="s.row.use_rag ? 'success' : 'info'" size="small" effect="plain">
+            {{ s.row.use_rag ? '开' : '关' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="状态" width="100">
+        <template #default="s">
+          <span class="tag-dot" :class="fmt.status(s.row.status)[1]">{{ fmt.status(s.row.status)[0] }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="进度" width="150">
+        <template #default="s">
+          <el-progress
+            :percentage="fmt.pct(s.row.done, s.row.total)"
+            :status="s.row.status === 'failed' ? 'exception' : (s.row.status === 'completed' ? 'success' : undefined)"
+            :stroke-width="6"></el-progress>
+        </template>
+      </el-table-column>
+      <el-table-column label="均分" width="90" align="right">
+        <template #default="s">
+          <b>{{ fmt.score(s.row.avg_overall) }}</b>
+        </template>
+      </el-table-column>
+      <el-table-column label="耗时" width="100">
+        <template #default="s">
+          <span class="muted">{{ fmt.duration(s.row.started_at, s.row.finished_at) }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" width="90" align="right">
+        <template #default="s">
+          <el-button link type="primary" @click="go('detail.html?task_id=' + s.row.task_id)">查看</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+  </div>
+
+  <!-- 后端未连接提示 -->
+  <el-alert
+    v-if="!online"
+    title="后端未连接"
+    type="warning"
+    :closable="false"
+    show-icon
+    description="页面能打开但拿不到数据。请在项目根目录执行：uvicorn api.main:app --reload --port 8000"></el-alert>
+
+</div>
+
+<script src="./vendor/vue.global.prod.js"></script>
+<script src="./vendor/element-plus.full.min.js"></script>
+<script src="./common.js"></script>
+<script>
+const { createApp, ref, onMounted } = Vue;
+const { ElMessage } = ElementPlus;
+
+createApp({
+  setup() {
+    const loading = ref(false);
+    const online = ref(true);
+    const tasks = ref([]);
+    const ov = ref({
+      task_count: 0,
+      question_count: 0,
+      model_count: 0,
+      knowledge_count: 0
+    });
+
+    const fmt = App.fmt;
+
+    function go(url) { location.href = url; }
+
+    async function load() {
+      loading.value = true;
+
+      /* 健康检查 —— 同时拿到知识库条数 */
+      try {
+        const h = await App.api.get('/api/health');
+        ov.value.knowledge_count = h.collection_count || 0;
+        online.value = true;
+      } catch (e) {
+        online.value = false;
+      }
+
+      /* 统计概览 —— 后端未实现时静默跳过 */
+      try {
+        const s = await App.api.get('/api/stats/overview');
+        ov.value = Object.assign({}, ov.value, s);
+      } catch (e) { /* 接口未实现，忽略 */ }
+
+      /* 任务列表 */
+      try {
+        const r = await App.api.get('/api/tasks?limit=8');
+        tasks.value = r.items || [];
+        if (!ov.value.task_count) ov.value.task_count = r.total || 0;
+      } catch (e) {
+        tasks.value = [];
+      }
+
+      loading.value = false;
+    }
+
+    onMounted(load);
+
+    return { loading, online, tasks, ov, fmt, go, load };
+  }
+}).use(ElementPlus).mount('#app');
+</script>
+
+<style>
+.quick {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+}
+.quick-item {
+  display: block;
+  padding: 15px 17px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  text-decoration: none;
+  color: var(--ink);
+  transition: border-color .15s, background .15s;
+}
+.quick-item:hover {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+.quick-item b {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 4px;
+  color: var(--el-color-primary);
+}
+.quick-item span {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  line-height: 1.6;
+}
+</style>
+</body>
+</html>

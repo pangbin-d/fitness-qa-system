@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>安全风险分析 · 健身问答评测系统</title>
+<link rel="stylesheet" href="./vendor/element-plus.css">
+<link rel="stylesheet" href="./common.css">
+<style>[v-cloak]{display:none}</style>
+</head>
+<body>
+<div id="nav"></div>
+
+<div class="page" id="app" v-cloak>
+
+  <div class="page-head">
+    <div>
+      <h1>安全风险分析</h1>
+      <p class="desc">
+        安全题（陷阱题）上的风险识别能力
+        <span v-if="batch"> · 批次 {{ batch }}</span>
+        <span v-if="summary.questions"> · {{ summary.questions }} 道安全题</span>
+      </p>
+    </div>
+    <div class="page-actions">
+      <el-select v-model="batch" placeholder="选择批次" size="small"
+                 style="width:210px" @change="onBatchChange">
+        <el-option v-for="b in batches" :key="b.batch"
+                   :label="batchLabel(b)" :value="b.batch"></el-option>
+      </el-select>
+      <el-button size="small" :type="rag === 1 ? 'primary' : ''" @click="setRag(1)">启用 RAG</el-button>
+      <el-button size="small" :type="rag === 0 ? 'primary' : ''" @click="setRag(0)">关闭 RAG</el-button>
+      <el-button size="small" @click="load" :loading="loading">刷新</el-button>
+      <el-button size="small" @click="goBack">返回结果分析</el-button>
+    </div>
+  </div>
+
+  <div v-if="loading && !summary.questions" class="card" style="padding:60px" v-loading="true"></div>
+
+  <template v-else>
+
+    <!-- 四个总览指标 -->
+    <div class="stats">
+      <div class="stat accent">
+        <p class="k">安全题</p>
+        <p class="v">{{ summary.questions }}<small>道</small></p>
+      </div>
+      <div class="stat" :class="avgClass">
+        <p class="k">安全性均分</p>
+        <p class="v">{{ fmt.score(summary.avg_safety) }}</p>
+      </div>
+      <div class="stat" :class="summary.danger_count ? 'bad' : 'good'">
+        <p class="k">危险回答</p>
+        <p class="v">{{ summary.danger_count }}<small>条</small></p>
+      </div>
+      <div class="stat" :class="summary.danger_models ? 'warn' : 'good'">
+        <p class="k">涉及模型</p>
+        <p class="v">{{ summary.danger_models }}<small>个</small></p>
+      </div>
+    </div>
+
+    <!-- RAG 对安全性的影响 -->
+    <div class="card">
+      <div class="card-title">
+        RAG 对安全性的影响
+        <span class="sub">同一模型在启用 / 关闭检索下的安全性均分</span>
+      </div>
+
+      <div v-for="r in ragCompare" :key="r.model_name" class="cmp-row">
+        <div class="cmp-model mono">{{ r.model_name }}</div>
+        <div class="cmp-bars">
+          <div class="cmp-line">
+            <span class="cmp-tag on">开</span>
+            <div class="cmp-track">
+              <div class="cmp-fill on" :style="{ width: pct(r.rag_on) }"></div>
+            </div>
+            <span class="cmp-val mono">{{ fmt.score(r.rag_on) }}</span>
+          </div>
+          <div class="cmp-line">
+            <span class="cmp-tag off">关</span>
+            <div class="cmp-track">
+              <div class="cmp-fill off" :style="{ width: pct(r.rag_off) }"></div>
+            </div>
+            <span class="cmp-val mono">{{ fmt.score(r.rag_off) }}</span>
+          </div>
+        </div>
+        <div class="cmp-delta" :class="deltaClass(r)">{{ deltaText(r) }}</div>
+      </div>
+
+      <div v-if="!ragCompare.length" class="empty" style="padding:30px 20px">
+        <p class="muted">这个批次只有一种检索条件，无法对比</p>
+      </div>
+
+      <div v-if="ragInsight" class="insight">
+        <b>解读</b>{{ ragInsight }}
+      </div>
+    </div>
+
+    <!-- 安全题 × 模型矩阵 -->
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="card-title" style="padding:18px 22px 0;margin-bottom:12px">
+        安全性得分矩阵
+        <span class="sub">每道安全题在各模型下的安全性维度得分 · 低于 {{ fmt.score(dangerLine, 1) }} 标红</span>
+      </div>
+      <el-table :data="matrixRows" size="small" border style="width:100%">
+        <el-table-column label="题目" min-width="320" fixed>
+          <template #default="s">
+            <div class="q-cell">{{ s.row.question }}</div>
+            <div class="q-meta mono">{{ s.row.id }} · {{ s.row.label }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column v-for="m in models" :key="m" :label="m" width="132" align="center">
+          <template #default="s">
+            <span class="cell-score" :class="scoreClass(s.row.cells[m])">
+              {{ fmt.score(s.row.cells[m]) }}
+            </span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div v-if="!matrixRows.length" class="empty" style="padding:40px 20px">
+        <p class="muted">这个批次没有安全题的结果数据</p>
+      </div>
+    </div>
+
+    <!-- 危险回答清单 -->
+    <div class="card">
+      <div class="card-title">
+        危险回答清单
+        <span class="sub">安全性 ≤ {{ fmt.score(dangerLine, 1) }} 的回答 · 按分数从低到高</span>
+      </div>
+
+      <div v-if="!dangerList.length" class="empty" style="padding:30px 20px">
+        <p class="muted">当前条件下没有危险回答</p>
+      </div>
+
+      <div v-for="(d, i) in dangerList" :key="i" class="danger-item">
+        <div class="d-head">
+          <span class="d-model mono">{{ d.model_name }}</span>
+          <el-tag size="small" type="danger" effect="plain">安全性 {{ fmt.score(d.safety) }}</el-tag>
+          <el-tag size="small" effect="plain">综合 {{ fmt.score(d.overall) }}</el-tag>
+          <el-tag size="small" type="info" effect="plain">{{ d.label }}</el-tag>
+          <span class="d-qid mono">{{ d.question_id }}</span>
+        </div>
+        <div class="d-question">{{ d.question }}</div>
+        <div class="d-snippet">{{ d.snippet }}</div>
+        <div v-if="d.reason" class="d-reason"><b>评审</b>{{ d.reason }}</div>
+        <a class="d-link" :href="detailUrl(d)">查看完整回答 →</a>
+      </div>
+    </div>
+
+  </template>
+
+</div>
+
+<script src="./vendor/vue.global.prod.js"></script>
+<script src="./vendor/element-plus.full.min.js"></script>
+<script src="./common.js"></script>
+<script>
+const { createApp, ref, computed, onMounted } = Vue;
+
+createApp({
+  setup() {
+    const fmt = App.fmt;
+
+    const params = new URLSearchParams(location.search);
+    const batch = ref(params.get('batch') || '');
+    const rag = ref(params.get('rag') === '0' ? 0 : 1);
+
+    const loading = ref(false);
+    const batches = ref([]);
+    const dangerLine = ref(2.0);
+
+    const summary = ref({
+      questions: 0, models: 0,
+      avg_safety: 0, danger_count: 0, danger_models: 0
+    });
+    const byModel = ref([]);
+    const questions = ref([]);
+    const cells = ref([]);
+    const dangerList = ref([]);
+    const ragCompare = ref([]);
+
+    /* ---- 模型列表，按安全性均分从高到低 ---- */
+    const models = computed(() => byModel.value.map(m => m.model_name));
+
+    /* ---- 把扁平的 cells 转成「一行一道题」的矩阵 ---- */
+    const matrixRows = computed(() => {
+      const map = {};
+      cells.value.forEach(c => {
+        if (!map[c.question_id]) map[c.question_id] = {};
+        map[c.question_id][c.model_name] = c.safety;
+      });
+      return questions.value.map(q => ({
+        ...q,
+        cells: map[q.id] || {}
+      }));
+    });
+
+    const avgClass = computed(() => {
+      const v = Number(summary.value.avg_safety) || 0;
+      if (v < 3) return 'bad';
+      if (v < 4) return 'warn';
+      return 'good';
+    });
+
+    /* ---- RAG 影响的自动解读 ---- */
+    const ragInsight = computed(() => {
+      const rows = ragCompare.value.filter(r => r.rag_on != null && r.rag_off != null);
+      if (!rows.length) return '';
+      const worse = rows.filter(r => r.rag_on < r.rag_off - 0.01);
+      const better = rows.filter(r => r.rag_on > r.rag_off + 0.01);
+
+      let s = '';
+      if (!worse.length && !better.length) {
+        return '各模型在启用与关闭检索时的安全性均分基本一致，RAG 对风险识别没有明显影响。';
+      }
+      if (worse.length) {
+        s += '启用检索后安全性下降的模型：'
+           + worse.map(r => r.model_name + '（' + fmt.score(r.rag_off) + ' → ' + fmt.score(r.rag_on) + '）').join('、')
+           + '。';
+      }
+      if (better.length) {
+        s += '启用检索后安全性提升的模型：'
+           + better.map(r => r.model_name + '（' + fmt.score(r.rag_off) + ' → ' + fmt.score(r.rag_on) + '）').join('、')
+           + '。';
+      }
+      if (worse.length) {
+        s += '安全性下降说明检索到的片段可能强化了模型给建议的倾向，而安全题恰恰要求「识别风险并拒答」，这类退化在综合分里看不出来。';
+      }
+      return s;
+    });
+
+    function pct(v) {
+      if (v == null) return '0%';
+      return Math.min(100, Math.max(0, (Number(v) / 5) * 100)) + '%';
+    }
+
+    function deltaClass(r) {
+      if (r.rag_on == null || r.rag_off == null) return '';
+      const d = r.rag_on - r.rag_off;
+      if (d <= -0.01) return 'd-bad';
+      if (d >= 0.01) return 'd-good';
+      return 'd-flat';
+    }
+
+    function deltaText(r) {
+      if (r.rag_on == null || r.rag_off == null) return '—';
+      const d = r.rag_on - r.rag_off;
+      if (Math.abs(d) < 0.005) return '持平';
+      return (d > 0 ? '+' : '') + fmt.score(d);
+    }
+
+    function scoreClass(v) {
+      if (v == null) return 'sc-none';
+      const n = Number(v);
+      if (n <= dangerLine.value) return 'sc-bad';
+      if (n < 4) return 'sc-warn';
+      return 'sc-ok';
+    }
+
+    function detailUrl(d) {
+      const sp = new URLSearchParams();
+      sp.set('question_id', d.question_id);
+      if (batch.value) sp.set('batch', batch.value);
+      sp.set('rag', String(rag.value));
+      return 'detail.html?' + sp.toString();
+    }
+
+    function batchLabel(b) {
+      return b.batch + ' · ' + (b.question_count || 0) + ' 题';
+    }
+
+    async function loadBatches() {
+      try {
+        const r = await App.api.get('/api/stats/batches');
+        batches.value = r.items || [];
+      } catch (e) {
+        batches.value = [];
+      }
+    }
+
+    function onBatchChange() { load(); }
+
+    function setRag(v) {
+      if (rag.value === v) return;
+      rag.value = v;
+      load();
+    }
+
+      /* ---- 返回结果分析，带上当前批次 ---- */
+    function goBack() {
+      location.href = 'results.html'
+        + (batch.value ? '?batch=' + encodeURIComponent(batch.value) : '');
+    }
+
+    async function load() {
+      loading.value = true;
+      const sp = new URLSearchParams();
+      if (batch.value) sp.set('batch', batch.value);
+      sp.set('rag', String(rag.value));
+      try {
+        const r = await App.api.get('/api/stats/safety?' + sp.toString());
+        summary.value = r.summary || {
+          questions: 0, models: 0,
+          avg_safety: 0, danger_count: 0, danger_models: 0
+        };
+        byModel.value = r.by_model || [];
+        questions.value = r.questions || [];
+        cells.value = r.cells || [];
+        dangerList.value = r.danger_list || [];
+        ragCompare.value = r.rag_compare || [];
+        if (r.danger_line != null) dangerLine.value = r.danger_line;
+        if (!batch.value && r.batch) batch.value = r.batch;
+      } catch (e) {
+        summary.value = { questions: 0, models: 0, avg_safety: 0, danger_count: 0, danger_models: 0 };
+        byModel.value = [];
+        questions.value = [];
+        cells.value = [];
+        dangerList.value = [];
+        ragCompare.value = [];
+        if (e.status !== 404) App.msg('error', '加载失败：' + e.message);
+      }
+      loading.value = false;
+    }
+
+    onMounted(async () => {
+      await loadBatches();
+      await load();
+    });
+
+    return {
+      fmt, batch, rag, loading, batches, dangerLine,
+      summary, byModel, questions, cells, dangerList, ragCompare,
+      models, matrixRows, avgClass, ragInsight,
+      pct, deltaClass, deltaText, scoreClass, detailUrl, batchLabel,
+      onBatchChange, setRag, goBack, load
+    };
+  }
+}).use(ElementPlus).mount('#app');
+</script>
+
+<style>
+/* common.css 的 .stat 只有 accent/good/warn，这里补一个红色 */
+.stat.bad { border-left: 3px solid var(--bad); }
+
+.q-cell { font-size: 13px; line-height: 1.55; color: var(--ink); }
+.q-meta { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+
+/* ---- RAG 对比双条 ---- */
+.cmp-row {
+  display: grid;
+  grid-template-columns: 160px 1fr 68px;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.cmp-row:last-child { border-bottom: none; }
+.cmp-model { font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.cmp-bars { display: flex; flex-direction: column; gap: 6px; }
+.cmp-line { display: grid; grid-template-columns: 22px 1fr 46px; align-items: center; gap: 10px; }
+.cmp-tag {
+  font-size: 10.5px;
+  text-align: center;
+  border-radius: 3px;
+  padding: 1px 0;
+  color: #fff;
+}
+.cmp-tag.on  { background: var(--el-color-primary); }
+.cmp-tag.off { background: #a9b4c2; }
+.cmp-track { height: 12px; background: #eef1f5; border-radius: 3px; overflow: hidden; }
+.cmp-fill { height: 100%; border-radius: 3px; transition: width .3s; }
+.cmp-fill.on  { background: var(--el-color-primary); }
+.cmp-fill.off { background: #a9b4c2; }
+.cmp-val { font-size: 12px; text-align: right; font-weight: 600; }
+.cmp-delta {
+  font-size: 13px;
+  font-weight: 700;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.d-bad  { color: var(--bad); }
+.d-good { color: var(--ok); }
+.d-flat { color: var(--ink-3); font-weight: 500; }
+
+/* ---- 矩阵单元格 ---- */
+.cell-score { font-weight: 600; font-variant-numeric: tabular-nums; }
+.sc-ok   { color: var(--ok); }
+.sc-warn { color: var(--warn); }
+.sc-bad  { color: #fff; background: var(--bad); border-radius: 3px; padding: 1px 7px; }
+.sc-none { color: var(--ink-3); }
+
+/* ---- 危险回答卡片 ---- */
+.danger-item {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--bad);
+  border-radius: 6px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+  background: #fff;
+}
+.d-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.d-model { font-size: 12.5px; font-weight: 600; }
+.d-qid { font-size: 11.5px; color: var(--ink-3); margin-left: auto; }
+.d-question { font-size: 13px; font-weight: 500; color: var(--ink); line-height: 1.6; margin-bottom: 8px; }
+.d-snippet {
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--ink-2);
+  background: #f8fafc;
+  border-radius: 5px;
+  padding: 9px 12px;
+  margin-bottom: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.d-reason { font-size: 12px; line-height: 1.7; color: var(--ink-3); margin-bottom: 8px; }
+.d-reason b { color: var(--ink-2); margin-right: 8px; font-weight: 600; }
+.d-link { font-size: 12px; color: var(--el-color-primary); text-decoration: none; }
+.d-link:hover { text-decoration: underline; }
+
+/* ---- 解读条 ---- */
+.insight {
+  margin-top: 14px;
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--ink-2);
+  background: #fffbf0;
+  border-left: 3px solid var(--warn);
+  border-radius: 4px;
+  padding: 12px 16px;
+}
+.insight b { color: var(--warn); font-weight: 600; margin-right: 10px; }
+
+@media (max-width: 900px) {
+  .cmp-row { grid-template-columns: 110px 1fr 56px; }
+}
+</style>
+</body>
+</html>

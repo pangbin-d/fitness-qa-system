@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>数据质量 · 健身问答评测系统</title>
+<link rel="stylesheet" href="./vendor/element-plus.css">
+<link rel="stylesheet" href="./common.css">
+<style>[v-cloak]{display:none}</style>
+</head>
+<body>
+<div id="nav"></div>
+
+<div class="page" id="app" v-cloak>
+
+  <section class="hero">
+    <div class="hero-head">
+      <div>
+        <h1>数据质量</h1>
+        <p class="hero-desc">
+          基于重复实验的评分一致性分析
+          <span v-if="batch"> · 批次 {{ batch }}</span>
+          <span v-if="summary.multi_run_combos"> · {{ summary.multi_run_combos }} 个组合多次运行</span>
+        </p>
+      </div>
+      <div class="hero-acts">
+        <el-select v-model="batch" placeholder="选择批次" size="small"
+                   style="width:210px" @change="onBatchChange">
+          <el-option v-for="b in batches" :key="b.batch"
+                     :label="batchLabel(b)" :value="b.batch"></el-option>
+        </el-select>
+        <el-button size="small" :type="rag === 1 ? 'primary' : ''" @click="setRag(1)">启用 RAG</el-button>
+        <el-button size="small" :type="rag === 0 ? 'primary' : ''" @click="setRag(0)">关闭 RAG</el-button>
+        <el-button size="small" @click="load" :loading="loading">刷新</el-button>
+      </div>
+    </div>
+
+    <div class="hero-body">
+      <div class="ring">
+        <svg viewBox="0 0 132 132" role="img" aria-label="稳定率">
+          <circle cx="66" cy="66" r="54" fill="none" stroke="rgba(255,255,255,.13)" stroke-width="11"/>
+          <circle cx="66" cy="66" r="54" fill="none" :stroke="ringColor" stroke-width="11"
+                  stroke-linecap="round" :stroke-dasharray="ringC" :stroke-dashoffset="ringOffset"
+                  transform="rotate(-90 66 66)"/>
+        </svg>
+        <div class="ring-txt">
+          <b>{{ fmt.score(summary.stable_rate, 1) }}<small>%</small></b>
+          <span>稳定率</span>
+        </div>
+      </div>
+
+      <div class="hero-metrics">
+        <div class="hm">
+          <span class="hm-k">评测组合</span>
+          <span class="hm-v">{{ summary.total_combos }}<small>组</small></span>
+        </div>
+        <div class="hm">
+          <span class="hm-k">平均极差</span>
+          <span class="hm-v" :class="avgRangeClass === 'bad' ? 'is-bad' : ''">{{ fmt.score(summary.avg_range) }}</span>
+        </div>
+        <div class="hm">
+          <span class="hm-k">高风险组合</span>
+          <span class="hm-v" :class="summary.high_risk_count ? 'is-bad' : ''">{{ summary.high_risk_count }}<small>组</small></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div v-if="loading && !summary.total_combos" class="card" style="padding:60px" v-loading="true"></div>
+
+  <template v-else>
+
+    <!-- 四个总览指标 -->
+    <div class="stats">
+      <div class="stat accent">
+        <p class="k">评测组合</p>
+        <p class="v">{{ summary.total_combos }}<small>组</small></p>
+      </div>
+      <div class="stat" :class="avgRangeClass">
+        <p class="k">平均极差</p>
+        <p class="v">{{ fmt.score(summary.avg_range) }}</p>
+      </div>
+      <div class="stat" :class="stableClass">
+        <p class="k">稳定率</p>
+        <p class="v">{{ fmt.score(summary.stable_rate, 1) }}<small>%</small></p>
+      </div>
+      <div class="stat" :class="summary.high_risk_count ? 'bad' : 'good'">
+        <p class="k">高风险组合</p>
+        <p class="v">{{ summary.high_risk_count }}<small>组</small></p>
+      </div>
+    </div>
+
+    <!-- 波动最大的题目 -->
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="card-title" style="padding:18px 22px 0;margin-bottom:12px">
+        <span class="sec-no">01</span>波动最大的题目
+        <span class="sub">同题同模型多次运行 · 极差 &gt; {{ fmt.score(highRisk, 1) }} 视为高风险</span>
+      </div>
+      <el-table :data="topVolatile" size="small" style="width:100%">
+        <el-table-column label="题目" min-width="280">
+          <template #default="s">
+            <div class="q-cell">{{ s.row.question }}</div>
+            <div class="q-meta mono">{{ s.row.question_id }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="分类" width="100">
+          <template #default="s">
+            <el-tag size="small" effect="plain">{{ s.row.label }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="model_name" label="模型" width="160" show-overflow-tooltip></el-table-column>
+        <el-table-column label="各次得分" width="220">
+          <template #default="s">
+            <div class="fcell">
+              <div class="ftrack">
+                <i class="fspan" :class="spanClass(s.row)" :style="spanStyle(s.row)"></i>
+                <i class="fdot" v-for="(p, i) in dotPositions(s.row)" :key="i" :style="{ left: p + '%' }"></i>
+              </div>
+              <div class="fnum mono">{{ scoreList(s.row) }}</div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="均值" width="72" align="right">
+          <template #default="s"><span class="mono">{{ fmt.score(s.row.avg) }}</span></template>
+        </el-table-column>
+        <el-table-column label="极差" width="80" align="right">
+          <template #default="s">
+            <b class="mono" :class="rangeClass(s.row.range)">{{ fmt.score(s.row.range) }}</b>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div v-if="!topVolatile.length" class="empty" style="padding:40px 20px">
+        <p class="muted">这个批次没有多次运行的数据，无法计算波动</p>
+      </div>
+    </div>
+
+    <!-- 按分类的稳定性 -->
+    <div class="card">
+      <div class="card-title">
+        <span class="sec-no">02</span>按分类的稳定性
+        <span class="sub">平均极差，条越短越稳定</span>
+      </div>
+
+      <div v-for="c in byCategory" :key="c.label" class="barrow">
+        <div class="barlabel">{{ c.label }}</div>
+        <div class="bartrack">
+          <div class="barfill" :class="barClass(c.avg_range)"
+               :style="{ width: barWidth(c.avg_range) }"></div>
+        </div>
+        <div class="barval mono">{{ fmt.score(c.avg_range) }}</div>
+        <div class="baraux muted">
+          {{ c.combos }} 组合<span v-if="c.high_risk"> · {{ c.high_risk }} 高风险</span>
+        </div>
+      </div>
+
+      <div v-if="!byCategory.length" class="empty" style="padding:30px 20px">
+        <p class="muted">暂无数据</p>
+      </div>
+    </div>
+
+    <!-- 质量结论 -->
+    <div v-if="insightHtml" class="card">
+      <div class="card-title">
+        <span class="sec-no">03</span>质量结论
+        <span class="sub">根据当前批次数据自动生成，可直接用于论文</span>
+      </div>
+      <div class="verdict">
+        <div class="v-icon">!</div>
+        <div>
+          <div class="v-label">QUALITY VERDICT</div>
+          <p class="v-text" v-html="insightHtml"></p>
+        </div>
+      </div>
+    </div>
+
+  </template>
+
+</div>
+
+<script src="./vendor/vue.global.prod.js"></script>
+<script src="./vendor/element-plus.full.min.js"></script>
+<script src="./common.js"></script>
+<script>
+const { createApp, ref, computed, onMounted } = Vue;
+
+createApp({
+  setup() {
+    const fmt = App.fmt;
+
+    const params = new URLSearchParams(location.search);
+    const batch = ref(params.get('batch') || '');
+    const rag = ref(params.get('rag') === '0' ? 0 : 1);
+
+    const loading = ref(false);
+    const batches = ref([]);
+    const highRisk = ref(0.8);
+    const summary = ref({
+      total_combos: 0, multi_run_combos: 0,
+      avg_range: 0, stable_rate: 0, high_risk_count: 0
+    });
+    const topVolatile = ref([]);
+    const byCategory = ref([]);
+
+    /* ---- 指标卡的边框颜色 ---- */
+    const avgRangeClass = computed(() => {
+      const v = Number(summary.value.avg_range) || 0;
+      if (v >= 0.5) return 'bad';
+      if (v >= 0.25) return 'warn';
+      return 'good';
+    });
+
+    const stableClass = computed(() => {
+      const v = Number(summary.value.stable_rate) || 0;
+      if (v >= 90) return 'good';
+      if (v >= 75) return 'warn';
+      return 'bad';
+    });
+
+    /* ---- 环形进度：r=54，周长 2πr ≈ 339.3 ---- */
+    const RING_C = 2 * Math.PI * 54;
+    const ringC = computed(() => RING_C.toFixed(1));
+    const ringOffset = computed(() => {
+      const v = Math.max(0, Math.min(100, Number(summary.value.stable_rate) || 0));
+      return (RING_C * (1 - v / 100)).toFixed(1);
+    });
+    const ringColor = computed(() => {
+      const v = Number(summary.value.stable_rate) || 0;
+      if (v >= 90) return '#4ade80';
+      if (v >= 75) return '#fbbf24';
+      return '#f87171';
+    });
+
+    /* ---- 分数轨道：1–5 分映射到 0–100%，评分下限是 1 不是 0 ---- */
+    function pct(v) {
+      const n = Number(v) || 0;
+      return Math.max(0, Math.min(100, ((n - 1) / 4) * 100));
+    }
+    function dotPositions(row) {
+      const s = (row && row.scores) || [];
+      return s.map(pct);
+    }
+    function spanStyle(row) {
+      const s = (row && row.scores) || [];
+      if (!s.length) return { display: 'none' };
+      const ps = s.map(pct);
+      const lo = Math.min.apply(null, ps);
+      const hi = Math.max.apply(null, ps);
+      return { left: lo + '%', width: (hi - lo) + '%' };
+    }
+    function spanClass(row) {
+      const r = Number(row && row.range) || 0;
+      if (r > highRisk.value) return 'is-bad';
+      if (r >= highRisk.value * 0.5) return 'is-mid';
+      return 'is-lo';
+    }
+
+    /* ---- 质量结论（带高亮），用 v-html 渲染 ---- */
+    const insightHtml = computed(() => {
+      const list = byCategory.value;
+      if (list.length < 2) return '';
+      const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      const sorted = list.slice().sort((a, b) => b.avg_range - a.avg_range);
+      const worst = sorted.slice(0, 2);
+      const best = sorted[sorted.length - 1];
+      const worstTxt = worst
+        .map(x => '<b class="is-warn">' + esc(x.label) + '（' + fmt.score(x.avg_range) + '）</b>')
+        .join('、');
+      let s = '平均极差最高的分类是 ' + worstTxt
+            + '，明显高于 <b class="is-ok">' + esc(best.label)
+            + '（' + fmt.score(best.avg_range) + '）</b>。';
+      s += '极差大意味着同一道题反复运行分数不一致，评审模型在这类题上判断不稳定，单个分数不宜直接当作结论。';
+      if (summary.value.high_risk_count) {
+        s += '当前有 <b class="is-bad">' + summary.value.high_risk_count + ' 个组合</b>的极差超过 '
+           + fmt.score(highRisk.value, 1) + '，建议在论文里单列讨论。';
+      }
+      return s;
+    });
+
+    function scoreList(row) {
+      const s = (row && row.scores) || [];
+      if (!s.length) return '—';
+      return s.map(x => fmt.score(x)).join(' / ');
+    }
+
+    function rangeClass(r) {
+      const v = Number(r) || 0;
+      if (v > highRisk.value) return 'rng-hi';
+      if (v >= highRisk.value * 0.5) return 'rng-mid';
+      return 'rng-lo';
+    }
+
+    function barClass(r) {
+      const v = Number(r) || 0;
+      if (v > highRisk.value) return 'bad';
+      if (v >= highRisk.value * 0.5) return 'warn';
+      return 'ok';
+    }
+
+    /* 条形宽度：以 1.5 为满格，超过就截断 */
+    function barWidth(r) {
+      const v = Number(r) || 0;
+      return Math.min(100, Math.round((v / 1.5) * 100)) + '%';
+    }
+
+    function batchLabel(b) {
+      return b.batch + ' · ' + (b.question_count || 0) + ' 题';
+    }
+
+    async function loadBatches() {
+      try {
+        const r = await App.api.get('/api/stats/batches');
+        batches.value = r.items || [];
+      } catch (e) {
+        batches.value = [];
+      }
+    }
+
+    function onBatchChange() { load(); }
+
+    function setRag(v) {
+      if (rag.value === v) return;
+      rag.value = v;
+      load();
+    }
+
+    async function load() {
+      loading.value = true;
+      const sp = new URLSearchParams();
+      if (batch.value) sp.set('batch', batch.value);
+      sp.set('rag', String(rag.value));
+      try {
+        const r = await App.api.get('/api/stats/quality?' + sp.toString());
+        summary.value = r.summary || {
+          total_combos: 0, multi_run_combos: 0,
+          avg_range: 0, stable_rate: 0, high_risk_count: 0
+        };
+        topVolatile.value = r.top_volatile || [];
+        byCategory.value = r.by_category || [];
+        if (r.high_risk_threshold != null) highRisk.value = r.high_risk_threshold;
+        // 没传批次时后端会按题目数自动选一批，把下拉框同步成它
+        if (!batch.value && r.batch) batch.value = r.batch;
+      } catch (e) {
+        summary.value = {
+          total_combos: 0, multi_run_combos: 0,
+          avg_range: 0, stable_rate: 0, high_risk_count: 0
+        };
+        topVolatile.value = [];
+        byCategory.value = [];
+        if (e.status !== 404) App.msg('error', '加载失败：' + e.message);
+      }
+      loading.value = false;
+    }
+
+    onMounted(async () => {
+      await loadBatches();
+      await load();
+    });
+
+    return {
+      fmt, batch, rag, loading, batches, highRisk,
+      summary, topVolatile, byCategory,
+      avgRangeClass, stableClass,
+      ringC, ringOffset, ringColor,
+      dotPositions, spanStyle, spanClass,
+      insightHtml,
+      scoreList, rangeClass, barClass, barWidth, batchLabel,
+      onBatchChange, setRag, load
+    };
+  }
+}).use(ElementPlus).mount('#app');
+</script>
+
+<style>
+/* common.css 的 .stat 只有 accent/good/warn，这里补一个红色 */
+.stat.bad { border-left: 3px solid var(--bad); }
+
+.q-cell { font-size: 13px; line-height: 1.55; color: var(--ink); }
+.q-meta { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+
+.rng-lo { color: var(--ok); }
+.rng-mid { color: var(--warn); }
+.rng-hi { color: var(--bad); }
+
+/* ============ 深色 Hero ============ */
+.hero {
+  background: linear-gradient(135deg, #1e293b 0%, #24425f 58%, #1d3b52 100%);
+  border-radius: 10px;
+  padding: 22px 26px 24px;
+  margin-bottom: 18px;
+  color: #e2e8f0;
+  box-shadow: 0 1px 2px rgba(15,23,42,.16), 0 8px 24px -12px rgba(15,23,42,.4);
+}
+.hero-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 18px; flex-wrap: wrap; }
+.hero h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -.01em; color: #f8fafc; }
+.hero-desc { margin: 5px 0 0; font-size: 12.5px; color: #94a3b8; }
+.hero-acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* Hero 里的 Element Plus 控件改成 ghost 风格 */
+.hero-acts .el-button {
+  --el-button-bg-color: rgba(255,255,255,.07);
+  --el-button-border-color: rgba(255,255,255,.16);
+  --el-button-text-color: #cbd5e1;
+  --el-button-hover-bg-color: rgba(255,255,255,.13);
+  --el-button-hover-border-color: rgba(255,255,255,.24);
+  --el-button-hover-text-color: #f1f5f9;
+  --el-button-active-bg-color: rgba(255,255,255,.18);
+  --el-button-active-border-color: rgba(255,255,255,.3);
+  --el-button-active-text-color: #f8fafc;
+}
+.hero-acts .el-button--primary {
+  --el-button-bg-color: var(--el-color-primary);
+  --el-button-border-color: var(--el-color-primary);
+  --el-button-text-color: #fff;
+  --el-button-hover-bg-color: #225689;
+  --el-button-hover-border-color: #225689;
+  --el-button-hover-text-color: #fff;
+  --el-button-active-bg-color: #1e4c78;
+  --el-button-active-border-color: #1e4c78;
+}
+.hero-acts .el-select .el-input__wrapper {
+  background: rgba(255,255,255,.07);
+  box-shadow: 0 0 0 1px rgba(255,255,255,.16) inset;
+}
+.hero-acts .el-select .el-input__wrapper:hover {
+  box-shadow: 0 0 0 1px rgba(255,255,255,.28) inset;
+}
+.hero-acts .el-select .el-input__inner { color: #cbd5e1; }
+.hero-acts .el-select .el-input__inner::placeholder { color: #7c8da3; }
+.hero-acts .el-select .el-select__caret { color: #94a3b8; }
+
+.hero-body { display: flex; align-items: center; gap: 36px; margin-top: 20px; flex-wrap: wrap; }
+
+/* 稳定率环形 */
+.ring { position: relative; width: 132px; height: 132px; flex-shrink: 0; }
+.ring svg { display: block; width: 132px; height: 132px; }
+.ring-txt {
+  position: absolute; inset: 0;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  pointer-events: none;
+}
+.ring-txt b { font-size: 25px; font-weight: 680; color: #f8fafc; line-height: 1; font-variant-numeric: tabular-nums; }
+.ring-txt b small { font-size: 12px; font-weight: 500; color: #94a3b8; margin-left: 1px; }
+.ring-txt span { font-size: 11px; color: #94a3b8; margin-top: 6px; letter-spacing: .06em; }
+
+.hero-metrics { display: flex; flex: 1; min-width: 0; }
+.hm { padding: 0 30px; border-left: 1px solid rgba(255,255,255,.1); }
+.hm:first-child { border-left: none; padding-left: 0; }
+.hm-k { display: block; font-size: 11.5px; color: #94a3b8; letter-spacing: .03em; margin-bottom: 5px; }
+.hm-v { display: block; font-size: 24px; font-weight: 650; color: #f8fafc; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.hm-v small { font-size: 12px; font-weight: 500; color: #94a3b8; margin-left: 2px; }
+.hm-v.is-bad { color: #f87171; }
+
+/* ============ 章节编号 ============ */
+.sec-no {
+  font-size: 11px; font-weight: 700; letter-spacing: .08em;
+  color: var(--el-color-primary); background: #eaf2fb;
+  padding: 2px 7px; border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============ 分数轨道 ============ */
+.fcell { min-width: 200px; }
+.ftrack {
+  position: relative; height: 8px; border-radius: 4px; margin: 2px 0 6px;
+  background:
+    repeating-linear-gradient(to right,
+      transparent 0, transparent calc(25% - 1px),
+      #dde3ea calc(25% - 1px), #dde3ea 25%),
+    #eef1f5;
+}
+.fspan { position: absolute; top: 0; height: 8px; border-radius: 4px; display: block; }
+.fspan.is-bad { background: linear-gradient(90deg, rgba(176,65,62,.34), var(--bad)); }
+.fspan.is-mid { background: linear-gradient(90deg, rgba(176,122,30,.34), var(--warn)); }
+.fspan.is-lo  { background: linear-gradient(90deg, rgba(63,125,78,.34), var(--ok)); }
+.fdot {
+  position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 50%;
+  background: #fff; border: 2px solid var(--ink-2);
+  transform: translate(-50%,-50%); display: block;
+}
+.fnum { font-size: 11.5px; color: var(--ink-3); letter-spacing: .01em; }
+
+/* 分类稳定性横条 */
+.barrow {
+  display: grid;
+  grid-template-columns: 92px 1fr 50px 118px;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.barlabel { font-size: 12.5px; color: var(--ink-2); text-align: right; white-space: nowrap; }
+.bartrack { height: 14px; background: #eef1f5; border-radius: 3px; overflow: hidden; }
+.barfill { height: 100%; border-radius: 3px; background: var(--el-color-primary); transition: width .3s; }
+.barfill.ok   { background: var(--ok); }
+.barfill.warn { background: var(--warn); }
+.barfill.bad  { background: var(--bad); }
+.barval { font-size: 12.5px; font-weight: 600; text-align: right; }
+.baraux { font-size: 11px; white-space: nowrap; }
+
+/* ============ 深色质量结论卡 ============ */
+.verdict {
+  background: linear-gradient(135deg, #1e293b 0%, #24425f 100%);
+  border-radius: 8px; padding: 18px 20px;
+  display: grid; grid-template-columns: 46px 1fr; gap: 16px; align-items: start;
+}
+.v-icon {
+  width: 46px; height: 46px; border-radius: 50%;
+  background: rgba(251,191,36,.14); border: 1px solid rgba(251,191,36,.32);
+  color: #fbbf24; font-size: 20px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center; line-height: 1;
+}
+.v-label { font-size: 10.5px; letter-spacing: .14em; color: #7c8da3; font-weight: 600; margin-bottom: 7px; }
+.v-text { margin: 0; font-size: 13px; line-height: 1.85; color: #cbd5e1; }
+.v-text b { color: #f8fafc; font-weight: 650; }
+.v-text b.is-bad { color: #f87171; }
+.v-text b.is-warn { color: #fbbf24; }
+.v-text b.is-ok { color: #4ade80; }
+
+@media (max-width: 900px) {
+  .hero { padding: 18px 16px 20px; }
+  .hero-body { gap: 22px; }
+  .hero-metrics { flex-direction: column; gap: 14px; width: 100%; }
+  .hm { padding: 0; border-left: none; }
+  .hm-v { font-size: 20px; }
+  .barrow { grid-template-columns: 76px 1fr 46px; }
+  .baraux { display: none; }
+  .verdict { grid-template-columns: 1fr; gap: 12px; }
+}
+
+@media print {
+  .hero-acts { display: none !important; }
+  .hero, .verdict {
+    background: #fff !important; color: var(--ink);
+    border: 1px solid var(--line); box-shadow: none;
+  }
+  .hero h1, .ring-txt b, .hm-v { color: var(--ink); }
+  .hero-desc, .hm-k, .ring-txt span { color: var(--ink-3); }
+  .hm { border-left-color: var(--line); }
+  .v-text { color: var(--ink-2); }
+  .v-text b { color: var(--ink); }
+  .v-label { color: var(--ink-3); }
+}
+</style>
+</body>
+</html>

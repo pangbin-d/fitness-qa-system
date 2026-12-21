@@ -1,0 +1,729 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>结果分析 · 健身问答评测系统</title>
+<link rel="stylesheet" href="./vendor/element-plus.css">
+<link rel="stylesheet" href="./common.css">
+<style>[v-cloak]{display:none}
+.chart.tall{height:420px}</style>
+</head>
+<body>
+<div id="nav"></div>
+
+<div class="page" id="app" v-cloak>
+
+  <div class="page-head">
+    <div>
+      <h1>结果分析</h1>
+      <p class="desc">多模型横向对比 · 四维得分 · 分类统计</p>
+    </div>
+    <div class="page-actions">
+      <el-select v-model="batch" placeholder="选择批次" style="width:240px"
+                 clearable @change="onBatchChange">
+        <el-option label="全部批次（混算）" value="all"></el-option>
+        <el-option v-for="b in batches" :key="b.batch"
+                   :label="batchLabel(b)" :value="b.batch"></el-option>
+      </el-select>
+      <span v-if="autoPicked" class="muted" style="font-size:12px">按题目数自动选中</span>
+      <el-button @click="load" :loading="loading">刷新</el-button>
+      <el-button @click="goSafety">安全风险分析 →</el-button>
+    </div>
+  </div>
+
+  <!-- 核心结论 -->
+  <div class="stats">
+    <div class="stat accent">
+      <p class="k">参评模型</p>
+      <p class="v">{{ modelRows.length }}<small>个</small></p>
+    </div>
+    <div class="stat good">
+      <p class="k">最高综合分（RAG 开）</p>
+      <p class="v">{{ fmt.score(bestOn) }}</p>
+    </div>
+    <div class="stat">
+      <p class="k">平均提升</p>
+      <p class="v">{{ avgDelta >= 0 ? '+' : '' }}{{ fmt.score(avgDelta) }}</p>
+    </div>
+    <div class="stat warn">
+      <p class="k">最大提升模型</p>
+      <p class="v" style="font-size:16px;line-height:1.4">{{ bestDeltaModel || '—' }}</p>
+    </div>
+  </div>
+
+    <!-- 图 1：各模型 RAG 前后（哑铃图） -->
+  <div class="card">
+    <div class="card-title">各模型 RAG 前后对比 <span class="sub">线段长度 = 增益 · 按增益排序</span></div>
+    <div ref="chartDumbbell" class="chart"></div>
+  </div>
+
+  <!-- 图 2：模型 × 分类热力图 -->
+  <div class="card">
+    <div class="card-title">模型 × 分类热力图 <span class="sub">启用 RAG 后的综合分</span></div>
+    <div ref="chartHeat" class="chart tall"></div>
+  </div>
+
+  <!-- 图 2b：题目 × 模型得分矩阵（单题对比入口） -->
+  <div class="card">
+    <div class="card-title">
+      题目得分矩阵 <span class="sub">每格 = 一道题在一个模型下的综合分 · 点击格子进入单题对比</span>
+    </div>
+    <div ref="chartQ" class="chart" style="height:340px"></div>
+    <p class="muted" style="font-size:12px;margin:8px 2px 0">
+      横轴可拖动翻页 · 颜色越深分越高 · 点任意格子看这道题各模型怎么答
+    </p>
+  </div>
+
+  <!-- 图 3 + 图 4 -->
+  <div class="chart-grid two">
+    <div class="card">
+      <div class="card-title">四维得分 <span class="sub">{{ radarModel || '请选择模型' }}</span></div>
+      <el-select v-model="radarModel" size="small" style="width:180px;margin-bottom:8px" placeholder="选择模型">
+        <el-option v-for="m in modelRows" :key="m.model_name" :label="m.model_name" :value="m.model_name"></el-option>
+      </el-select>
+      <div ref="chartRadar" class="chart"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">知识库内 vs 超纲 <span class="sub">RAG 的适用边界</span></div>
+      <div ref="chartKb" class="chart"></div>
+    </div>
+  </div>
+
+  <!-- 明细表 -->
+  <div class="card" style="padding:0;overflow:hidden">
+    <div class="card-title" style="padding:18px 22px 0;margin-bottom:12px">模型明细</div>
+    <el-table :data="modelRows" empty-text="暂无数据，先跑一次评测任务" style="width:100%">
+      <el-table-column prop="model_name" label="模型" min-width="180" show-overflow-tooltip></el-table-column>
+      <el-table-column label="关闭 RAG" width="110" align="right">
+        <template #default="s">
+          <span class="mono">{{ fmt.score(s.row.off && s.row.off.overall) }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="启用 RAG" width="110" align="right">
+        <template #default="s">
+          <b class="mono">{{ fmt.score(s.row.on && s.row.on.overall) }}</b>
+        </template>
+      </el-table-column>
+      <el-table-column label="提升" width="130">
+        <template #default="s">
+          <div class="bar-wrap">
+            <div class="bar">
+              <i :class="deltaClass(s.row.delta)" :style="{width: barWidth(s.row.delta)}"></i>
+            </div>
+            <span class="bar-num" :style="{color: deltaColor(s.row.delta)}">
+              {{ s.row.delta > 0 ? '+' : '' }}{{ fmt.score(s.row.delta) }}
+            </span>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="准确性" width="86" align="right">
+        <template #default="s"><span class="mono">{{ fmt.score(s.row.on && s.row.on.accuracy) }}</span></template>
+      </el-table-column>
+      <el-table-column label="完整性" width="86" align="right">
+        <template #default="s"><span class="mono">{{ fmt.score(s.row.on && s.row.on.completeness) }}</span></template>
+      </el-table-column>
+      <el-table-column label="安全性" width="86" align="right">
+        <template #default="s"><span class="mono">{{ fmt.score(s.row.on && s.row.on.safety) }}</span></template>
+      </el-table-column>
+      <el-table-column label="相关性" width="86" align="right">
+        <template #default="s"><span class="mono">{{ fmt.score(s.row.on && s.row.on.relevance) }}</span></template>
+      </el-table-column>
+      <el-table-column label="平均耗时" width="106" align="right">
+        <template #default="s">
+          <span class="muted">{{ s.row.avg_latency_ms ? Math.round(s.row.avg_latency_ms) + ' ms' : '—' }}</span>
+        </template>
+      </el-table-column>
+    </el-table>
+  </div>
+
+</div>
+
+<script src="./vendor/vue.global.prod.js"></script>
+<script src="./vendor/element-plus.full.min.js"></script>
+<script src="./vendor/echarts.min.js"></script>
+<script src="./common.js"></script>
+<script>
+const { createApp, ref, computed, onMounted, onUnmounted, watch, nextTick } = Vue;
+const { ElMessage } = ElementPlus;
+
+createApp({
+  setup() {
+    const fmt = App.fmt;
+
+    const loading = ref(false);
+    const batch = ref('');          // 当前选中批次；'' 表示还没决定，交给后端自动选
+    const batches = ref([]);        // 下拉选项，按题目数倒序
+    const autoPicked = ref(false);  // 当前批次是不是后端自动选中的
+        const modelRows = ref([]);
+    const heatData = ref({ models: [], topics: [], cells: [] });
+    const qData = ref({ models: [], questions: [], cells: [] });
+    const kbRows = ref([]);
+    const radarModel = ref('');
+
+    const chartDumbbell = ref(null);
+    const chartRadar = ref(null);
+    const chartHeat = ref(null);
+    const chartKb = ref(null);
+    const chartQ = ref(null);
+
+    let inst = { dumbbell: null, radar: null, heat: null, kb: null, q: null };
+
+    const COLORS = ['#2b6cb0', '#3f7d4e', '#b07a1e', '#8b5a96', '#b0413e', '#4a7c8c'];
+
+    /* ---- 派生统计 ---- */
+    const bestOn = computed(() => {
+      const v = modelRows.value.map(m => m.on && m.on.overall).filter(x => typeof x === 'number');
+      return v.length ? Math.max.apply(null, v) : null;
+    });
+
+    const avgDelta = computed(() => {
+      const v = modelRows.value.map(m => m.delta).filter(x => typeof x === 'number');
+      if (!v.length) return 0;
+      return v.reduce((a, b) => a + b, 0) / v.length;
+    });
+
+    const bestDeltaModel = computed(() => {
+      let best = null;
+      modelRows.value.forEach(m => {
+        if (typeof m.delta !== 'number') return;
+        if (!best || m.delta > best.delta) best = m;
+      });
+      return best ? best.model_name : '';
+    });
+
+    function deltaColor(d) {
+      if (typeof d !== 'number') return 'var(--ink-3)';
+      if (d > 0.5) return 'var(--ok)';
+      if (d > 0) return 'var(--el-color-primary)';
+      return 'var(--bad)';
+    }
+    function deltaClass(d) {
+      if (typeof d !== 'number') return '';
+      if (d > 0.5) return 'hi';
+      if (d < 0) return 'lo';
+      return '';
+    }
+    function barWidth(d) {
+      if (typeof d !== 'number') return '0%';
+      return Math.min(100, Math.abs(d) / 1.0 * 100) + '%';
+    }
+
+    /* ---- 数据加载 ---- */
+    async function loadBatches() {
+      try {
+        const r = await App.api.get('/api/stats/batches');
+        batches.value = r.items || [];
+      } catch (e) {
+        batches.value = [];
+      }
+    }
+
+    function batchLabel(b) {
+      const n = b.question_count || 0;
+      return b.batch + ' · ' + n + ' 题';
+    }
+
+    function onBatchChange() {
+      // 用户手动选了，就不再算「自动选中」
+      autoPicked.value = false;
+      load();
+    }
+    async function load() {
+      loading.value = true;
+      const q = batch.value ? '?batch=' + encodeURIComponent(batch.value) : '';
+
+      try {
+        const r = await App.api.get('/api/stats/models' + q);
+        modelRows.value = r.items || [];
+        if (!batch.value && r.applied_batch) {
+          batch.value = r.applied_batch;
+          autoPicked.value = true;
+        }
+        if (modelRows.value.length && !radarModel.value) {
+          radarModel.value = modelRows.value[0].model_name;
+        }
+      } catch (e) {
+        modelRows.value = [];
+        if (e.status !== 404) App.msg('error', '加载模型统计失败：' + e.message);
+      }
+
+      try {
+        const h = await App.api.get('/api/stats/heatmap' + q);
+        heatData.value = {
+          models: h.models || [],
+          topics: h.topics || [],
+          cells:  h.cells  || []
+        };
+      } catch (e) {
+        heatData.value = { models: [], topics: [], cells: [] };
+      }
+
+      try {
+        const k = await App.api.get('/api/stats/kb' + q);
+        kbRows.value = k.items || [];
+      } catch (e) {
+        kbRows.value = [];
+      }
+
+      try {
+        const m = await App.api.get('/api/stats/question-matrix' + q);
+        qData.value = {
+          models:    m.models    || [],
+          questions: m.questions || [],
+          cells:     m.cells     || []
+        };
+      } catch (e) {
+        qData.value = { models: [], questions: [], cells: [] };
+      }
+
+      loading.value = false;
+      await nextTick();
+      renderAll();
+    }
+
+    /* ---- 图表 ---- */
+    function initChart(el, key) {
+      if (!el) return null;
+      if (inst[key]) return inst[key];
+      inst[key] = echarts.init(el);
+      return inst[key];
+    }
+
+    function renderAll() {
+      renderDumbbell();
+      renderRadar();
+      renderHeatmap();
+      renderKb();
+      renderQMatrix();
+    }
+
+    function renderRadar() {
+      const c = initChart(chartRadar.value, 'radar');
+      if (!c) return;
+      const m = modelRows.value.find(x => x.model_name === radarModel.value);
+      if (!m) {
+        c.clear();
+        c.setOption({
+          title: { text: '选择模型后显示', left: 'center', top: 'middle', textStyle: { color: '#8d97a5', fontSize: 12, fontWeight: 'normal' } }
+        });
+        return;
+      }
+
+      const dims = [
+        { key: 'accuracy', label: '准确性' },
+        { key: 'completeness', label: '完整性' },
+        { key: 'safety', label: '安全性' },
+        { key: 'relevance', label: '相关性' }
+      ];
+
+      c.setOption({
+        tooltip: {},
+        legend: { data: ['关闭 RAG', '启用 RAG'], bottom: 0 },
+        radar: {
+          indicator: dims.map(d => ({ name: d.label, max: 5 })),
+          radius: '62%',
+          center: ['50%', '46%'],
+          axisName: { fontSize: 11, color: '#5b6572' },
+          splitLine: { lineStyle: { color: '#e8ecf1' } },
+          splitArea: { areaStyle: { color: ['#fff', '#fafbfc'] } }
+        },
+        series: [{
+          type: 'radar',
+          data: [
+            {
+              value: dims.map(d => (m.off && m.off[d.key]) || 0),
+              name: '关闭 RAG',
+              lineStyle: { color: '#9aa8ba', width: 1.6 },
+              itemStyle: { color: '#9aa8ba' },
+              areaStyle: { color: 'rgba(154,168,186,.16)' }
+            },
+            {
+              value: dims.map(d => (m.on && m.on[d.key]) || 0),
+              name: '启用 RAG',
+              lineStyle: { color: '#2b6cb0', width: 2 },
+              itemStyle: { color: '#2b6cb0' },
+              areaStyle: { color: 'rgba(43,108,176,.18)' }
+            }
+          ]
+        }]
+      }, true);
+    }
+    function renderDumbbell() {
+      const c = initChart(chartDumbbell.value, 'dumbbell');
+      if (!c) return;
+
+      // 只留 off/on 都齐的模型，按增益降序
+      const rows = modelRows.value
+        .filter(m => m.off && m.on
+          && typeof m.off.overall === 'number'
+          && typeof m.on.overall === 'number')
+        .slice()
+        .sort((a, b) => (b.delta || 0) - (a.delta || 0));
+
+      if (!rows.length) {
+        c.clear();
+        c.setOption({
+          title: { text: '暂无数据，先跑一次评测任务', left: 'center', top: 'middle',
+                   textStyle: { color: '#8d97a5', fontSize: 12, fontWeight: 'normal' } }
+        });
+        return;
+      }
+
+      // y 轴从下往上排，所以倒过来让增益最大的在最上面
+      const cats = rows.map(m => m.model_name).reverse();
+      const idx = i => rows.length - 1 - i;
+
+      const lineData = rows.map((m, i) => [idx(i), m.off.overall, m.on.overall]);
+      const offData  = rows.map((m, i) => [m.off.overall, idx(i), m.model_name]);
+      const onData   = rows.map((m, i) => [m.on.overall,  idx(i), m.model_name]);
+      const tagData  = rows.map((m, i) => [5, idx(i), m.delta]);
+
+      c.setOption({
+        tooltip: {
+          trigger: 'item',
+          formatter: p => {
+            const nm = p.value[2];
+            const row = rows.find(x => x.model_name === nm);
+            if (!row) return '';
+            const d = typeof row.delta === 'number' ? row.delta : 0;
+            return '<b>' + nm + '</b><br/>'
+              + '关闭 RAG：' + Number(row.off.overall).toFixed(2) + '<br/>'
+              + '启用 RAG：' + Number(row.on.overall).toFixed(2) + '<br/>'
+              + '增益：' + (d > 0 ? '+' : '') + d.toFixed(2);
+          }
+        },
+        grid: { left: 128, right: 88, top: 20, bottom: 40 },
+        xAxis: {
+          type: 'value', min: 0, max: 5,
+          splitLine: { lineStyle: { color: '#eef1f5' } },
+          axisLabel: { fontSize: 11 }
+        },
+        yAxis: {
+          type: 'category', data: cats,
+          axisLabel: { fontSize: 11 },
+          axisTick: { show: false }
+        },
+        series: [
+          {
+            name: '增益',
+            type: 'custom',
+            renderItem: function (params, api) {
+              const y  = api.value(0);
+              const x1 = api.value(1);
+              const x2 = api.value(2);
+              const p1 = api.coord([x1, y]);
+              const p2 = api.coord([x2, y]);
+              return {
+                type: 'line',
+                shape: { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1] },
+                style: { stroke: '#c3cddb', lineWidth: 6, lineCap: 'round' }
+              };
+            },
+            data: lineData,
+            silent: true,
+            z: 1
+          },
+          {
+            name: '关闭 RAG',
+            type: 'scatter',
+            data: offData,
+            symbolSize: 11,
+            itemStyle: { color: '#fff', borderColor: '#c3cddb', borderWidth: 3 },
+            z: 2
+          },
+          {
+            name: '启用 RAG',
+            type: 'scatter',
+            data: onData,
+            symbolSize: 11,
+            itemStyle: { color: '#2b6cb0', borderColor: '#fff', borderWidth: 2 },
+            z: 3
+          },
+          {
+            name: '增益标注',
+            type: 'scatter',
+            data: tagData,
+            symbolSize: 1,
+            itemStyle: { color: 'transparent' },
+            label: {
+              show: true, position: 'right', distance: 6,
+              fontSize: 11.5, fontWeight: 'bold', color: '#3f7d4e',
+              formatter: p => (p.value[2] > 0 ? '+' : '') + Number(p.value[2]).toFixed(2)
+            },
+            silent: true,
+            z: 4
+          }
+        ]
+      }, true);
+    }
+
+    function renderHeatmap() {
+      const c = initChart(chartHeat.value, 'heat');
+      if (!c) return;
+      const d = heatData.value;
+
+      if (!d.models.length || !d.topics.length) {
+        c.clear();
+        c.setOption({
+          title: { text: '暂无数据', left: 'center', top: 'middle',
+                   textStyle: { color: '#8d97a5', fontSize: 12, fontWeight: 'normal' } }
+        });
+        return;
+      }
+
+      const pick = x => (typeof x.on === 'number' ? x.on : x.off);
+      const vals = d.cells.map(pick).filter(v => typeof v === 'number');
+      const vmin = vals.length ? Math.min.apply(null, vals) : 0;
+      const vmax = vals.length ? Math.max.apply(null, vals) : 5;
+
+      const data = d.cells.map(x => {
+        const v = pick(x);
+        return { value: [x.x, x.y, typeof v === 'number' ? v : '-'], raw: x };
+      });
+
+      c.setOption({
+        tooltip: {
+          formatter: p => {
+            const r = p.data && p.data.raw;
+            if (!r) return '';
+            const f  = v => (typeof v === 'number' ? v.toFixed(2) : '—');
+            const dl = (typeof r.off === 'number' && typeof r.on === 'number')
+              ? r.on - r.off : null;
+            return '<b>' + r.model_name + '</b><br/>'
+              + r.label + '（' + r.count + ' 题）<br/>'
+              + '关闭 RAG：' + f(r.off) + '<br/>'
+              + '启用 RAG：' + f(r.on) + '<br/>'
+              + '增益：' + (dl === null ? '—'
+                  : (dl > 0 ? '+' : '') + dl.toFixed(2));
+          }
+        },
+        grid: { left: 128, right: 24, top: 46, bottom: 74 },
+        xAxis: {
+          type: 'category',
+          data: d.topics.map(t => t.label),
+          position: 'top',
+          splitArea: { show: true },
+          axisLabel: { fontSize: 11, interval: 0, rotate: d.topics.length > 6 ? 24 : 0 },
+          axisTick: { show: false }
+        },
+        yAxis: {
+          type: 'category',
+          data: d.models,
+          splitArea: { show: true },
+          axisLabel: { fontSize: 11 },
+          axisTick: { show: false }
+        },
+        visualMap: {
+          min: vmin, max: vmax,
+          calculable: false,
+          orient: 'horizontal',
+          left: 'center', bottom: 6,
+          textStyle: { fontSize: 11, color: '#5b6572' },
+          inRange: {
+            color: ['#dfe9f3', '#b9d5ea', '#7fb3d8', '#4a8ec2', '#2b6cb0', '#17456e']
+          }
+        },
+        series: [{
+          type: 'heatmap',
+          data: data,
+          label: {
+            show: true, fontSize: 10.5,
+            formatter: p => (typeof p.value[2] === 'number'
+              ? p.value[2].toFixed(2) : '—')
+          },
+          emphasis: {
+            itemStyle: { shadowBlur: 8, shadowColor: 'rgba(0,0,0,.25)' }
+          }
+        }]
+      }, true);
+    }
+
+    function renderKb() {
+      const c = initChart(chartKb.value, 'kb');
+      if (!c) return;
+
+      if (!kbRows.value.length) {
+        c.clear();
+        c.setOption({
+          title: { text: '暂无数据', left: 'center', top: 'middle',
+                   textStyle: { color: '#8d97a5', fontSize: 12, fontWeight: 'normal' } }
+        });
+        return;
+      }
+
+      const names = kbRows.value.map(m => m.model_name);
+      const kb  = kbRows.value.map(m => (m.kb  && typeof m.kb.on  === 'number') ? m.kb.on  : null);
+      const oob = kbRows.value.map(m => (m.oob && typeof m.oob.on === 'number') ? m.oob.on : null);
+
+      c.setOption({
+        tooltip: {
+          trigger: 'axis', axisPointer: { type: 'shadow' },
+          formatter: ps => {
+            const m = kbRows.value[ps[0].dataIndex];
+            if (!m) return '';
+            const f = v => (typeof v === 'number' ? v.toFixed(2) : '—');
+            const d = x => (x && typeof x.delta === 'number')
+              ? (x.delta > 0 ? '+' : '') + x.delta.toFixed(2) : '—';
+            return '<b>' + m.model_name + '</b><br/>'
+              + '库内（' + (m.kb.count || 0) + ' 题）：' + f(m.kb.on)
+              + '　增益 ' + d(m.kb) + '<br/>'
+              + '超纲（' + (m.oob.count || 0) + ' 题）：' + f(m.oob.on)
+              + '　增益 ' + d(m.oob);
+          }
+        },
+        legend: { data: ['知识库内', '超纲题'], bottom: 0 },
+        grid: { left: 44, right: 20, top: 30, bottom: 62 },
+        xAxis: {
+          type: 'category', data: names,
+          axisLabel: { fontSize: 10.5, interval: 0, rotate: names.length > 3 ? 22 : 0 }
+        },
+        yAxis: {
+          type: 'value', min: 0, max: 5,
+          splitLine: { lineStyle: { color: '#eef1f5' } }
+        },
+        series: [
+          {
+            name: '知识库内', type: 'bar', data: kb,
+            barMaxWidth: 24, barGap: '16%',
+            itemStyle: { color: '#2b6cb0', borderRadius: [3, 3, 0, 0] },
+            label: {
+              show: true, position: 'top', fontSize: 10.5, fontWeight: 'bold',
+              formatter: p => p.value ? Number(p.value).toFixed(2) : ''
+            }
+          },
+          {
+            name: '超纲题', type: 'bar', data: oob,
+            barMaxWidth: 24,
+            itemStyle: { color: '#e8a33d', borderRadius: [3, 3, 0, 0] },
+            label: {
+              show: true, position: 'top', fontSize: 10.5,
+              formatter: p => p.value ? Number(p.value).toFixed(2) : ''
+            }
+          }
+        ]
+      }, true);
+    }
+    /* 题目 × 模型得分矩阵：60 道题横排，点格子进单题对比 */
+    function renderQMatrix() {
+      const c = initChart(chartQ.value, 'q');
+      if (!c) return;
+      const d = qData.value;
+
+      if (!d.models.length || !d.questions.length) {
+        c.clear();
+        c.setOption({
+          title: { text: '暂无数据', left: 'center', top: 'middle',
+                   textStyle: { color: '#8d97a5', fontSize: 12, fontWeight: 'normal' } }
+        });
+        return;
+      }
+
+      const qLabels = d.questions.map(x => x.id);
+      const vals = d.cells.map(x => x.score).filter(v => typeof v === 'number');
+      const vmin = vals.length ? Math.min.apply(null, vals) : 0;
+      const vmax = vals.length ? Math.max.apply(null, vals) : 5;
+      const showZoom = qLabels.length > 30;
+
+      const data = d.cells.map(x => ({
+        value: [qLabels.indexOf(x.question_id), d.models.indexOf(x.model_name),
+                typeof x.score === 'number' ? x.score : '-'],
+        raw: x
+      }));
+
+      c.setOption({
+        tooltip: {
+          formatter: p => {
+            const r = p.data && p.data.raw;
+            if (!r) return '';
+            const qm = d.questions[qLabels.indexOf(r.question_id)] || {};
+            return '<b>' + r.model_name + '</b><br/>'
+              + r.question_id + '\u3000' + (qm.label || '') + '<br/>'
+              + '综合分：' + (typeof r.score === 'number' ? r.score.toFixed(2) : '—') + '<br/>'
+              + (r.run_count > 1
+                  ? '重复 ' + r.run_count + ' 次 · 极差 ' + Number(r.run_range).toFixed(2)
+                  : '单次运行')
+              + '<br/><span style="color:#8d97a5">点击查看这道题</span>';
+          }
+        },
+        grid: { left: 118, right: 22, top: 26, bottom: showZoom ? 82 : 46 },
+        xAxis: {
+          type: 'category', data: qLabels,
+          splitArea: { show: true },
+          axisLabel: { fontSize: 10, interval: 0, rotate: 60 },
+          axisTick: { show: false }
+        },
+        yAxis: {
+          type: 'category', data: d.models,
+          splitArea: { show: true },
+          axisLabel: { fontSize: 11 },
+          axisTick: { show: false }
+        },
+        dataZoom: showZoom ? [
+          { type: 'inside', xAxisIndex: 0, start: 0, end: 34 },
+          { type: 'slider', xAxisIndex: 0, height: 16, bottom: 6, start: 0, end: 34,
+            borderColor: '#e8ecf1', fillerColor: 'rgba(43,108,176,.10)',
+            handleStyle: { color: '#2b6cb0' }, textStyle: { fontSize: 10, color: '#8d97a5' } }
+        ] : [],
+        visualMap: {
+          min: vmin, max: vmax,
+          calculable: false, orient: 'horizontal',
+          left: 'center', bottom: showZoom ? 28 : 4,
+          itemWidth: 10, itemHeight: 80,
+          textStyle: { fontSize: 10, color: '#5b6572' },
+          inRange: { color: ['#dfe9f3', '#b9d5ea', '#7fb3d8', '#4a8ec2', '#2b6cb0', '#17456e'] }
+        },
+        series: [{
+          type: 'heatmap',
+          data: data,
+          label: { show: false },
+          emphasis: { itemStyle: { shadowBlur: 8, shadowColor: 'rgba(0,0,0,.25)' } }
+        }]
+      }, true);
+
+      c.off('click');
+      c.on('click', p => {
+        const r = p.data && p.data.raw;
+        if (!r) return;
+        const sp = new URLSearchParams();
+        sp.set('question_id', r.question_id);
+        if (batch.value) sp.set('batch', batch.value);
+        sp.set('rag', '1');
+        location.href = 'detail.html?' + sp.toString();
+      });
+    }
+
+    function onResize() {
+      Object.keys(inst).forEach(k => inst[k] && inst[k].resize());
+    }
+
+    watch(radarModel, () => nextTick(renderRadar));
+
+    onMounted(async () => {
+      await loadBatches();   // 先拿批次列表，再查数据
+      await load();
+      window.addEventListener('resize', onResize);
+    });
+
+    onUnmounted(() => {
+      window.removeEventListener('resize', onResize);
+      Object.keys(inst).forEach(k => { if (inst[k]) inst[k].dispose(); });
+    });
+
+     function goSafety() {
+      var q = batch.value ? ('?batch=' + encodeURIComponent(batch.value)) : '';
+      location.href = 'safety.html' + q;
+    }
+
+    return {
+      fmt, loading, batch, batches, autoPicked,
+      modelRows, heatData, kbRows, radarModel,
+      chartDumbbell, chartRadar, chartHeat, chartKb, chartQ,
+      bestOn, avgDelta, bestDeltaModel,
+      deltaColor, deltaClass, barWidth, batchLabel, onBatchChange, load, goSafety
+    };
+  }
+}).use(ElementPlus).mount('#app');
+</script>
+</body>
+</html>
